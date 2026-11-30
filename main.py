@@ -104,6 +104,8 @@ class RepositoryMemory:
     runner_sightings: RunnerSightings
     # Queued jobs of a size we serve, as the last completed cycle read them; only for the cycle summary
     jobs_queued: int = 0
+    # Runs seen finished last cycle with an unknown attempt (finished_run_leaves); losing it costs each a cycle
+    runs_seen_finished: frozenset[int] = frozenset()
 
 
 def empty_memory() -> RepositoryMemory:
@@ -356,8 +358,12 @@ def run_cycle(
     sightings = update_sightings(
         sightings, allocations, registrations_by_name, demand, cycle_started_at
     )
-    watched_run_ids = stop_watching_finished_runs(
-        github, repo.api_base_url, watched_run_ids, jobs_by_run
+    watched_run_ids, runs_seen_finished = stop_watching_finished_runs(
+        github,
+        repo.api_base_url,
+        watched_run_ids,
+        jobs_by_run,
+        memory.runs_seen_finished,
     )
     return RepositoryMemory(
         watched_run_ids,
@@ -366,6 +372,7 @@ def run_cycle(
         records,
         sightings,
         jobs_queued=len(demand.waiting_jobs),
+        runs_seen_finished=runs_seen_finished,
     )
 
 

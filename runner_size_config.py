@@ -40,13 +40,14 @@ NAMED_SIZES = {
 }
 
 # Experimental custom sizes: slurm-runner-4cpu-2mempercpu-30:00time-16tmpdisk asks for 4 CPUs,
-# 2 GiB per CPU, a 30-minute job and 16 GiB of tmpdisk. The time and tmpdisk parts are optional.
+# 2 GiB per CPU, a 30-minute job and 16 GiB of tmpdisk. The time and tmpdisk parts are optional. Each part
+# is bounded, so that a longer one, which no node could hold, is no size rather than an overflow
 CUSTOM_SIZE_LABEL = re.compile(
     r"slurm-runner-"
-    r"(?P<cpus>\d+)cpu-"
-    r"(?P<mem_per_cpu_gib>\d+)mempercpu"
-    r"(?:-(?P<job_budget>[\d:]+)time)?"
-    r"(?:-(?P<tmpdisk_gib>\d+)tmpdisk)?"
+    r"(?P<cpus>\d{1,6})cpu-"
+    r"(?P<mem_per_cpu_gib>\d{1,6})mempercpu"
+    r"(?:-(?P<job_budget>[\d:]{1,12})time)?"
+    r"(?:-(?P<tmpdisk_gib>\d{1,6})tmpdisk)?"
 )
 # The named sizes' budget, in Slurm's time format
 CUSTOM_SIZE_DEFAULT_JOB_BUDGET = "30:00"

@@ -13,8 +13,14 @@ SLURM_COMMAND_TIMEOUT = 60
 GITHUB_API_VERSION = "2022-11-28"
 # The shortest gap between cycles; trades latency against requests, nothing else
 MIN_SECONDS_BETWEEN_CYCLES = 2
+# How much of an entry the daemon cannot read goes into the log line, which shows what GitHub sent: a job of a
+# few dozen steps fits whole; a run is cut in its repository objects, after every field the daemon reads
+LOGGED_ENTRY_MAX_CHARS = 8000
 # GitHub REST best practices: at least 1 s between mutative requests
 MIN_SECONDS_BETWEEN_WRITES = 1
+# The longest wait taken from GitHub's headers (retry-after, x-ratelimit-reset): its rate-limit window is an
+# hour, after which the daemon asks again and GitHub answers again; a longer one would stall it for years
+LONGEST_WAIT_FROM_HEADERS_S = 60 * 60
 # GitHub rate-limit docs: no retry-after and no reset -> wait 1 min, longer if repeated
 FIRST_WAIT_WITHOUT_RETRY_AFTER_S = 60
 # Caps the doubling; bounds how late the end of a long GitHub fault is noticed
@@ -23,6 +29,9 @@ LONGEST_WAIT_WITHOUT_RETRY_AFTER_S = 15 * 60
 NEWEST_RUNS_PAGE_SIZE = 30
 # One run-history page (2-6 s, one counted request) a minute; trades how long a missed run stays unseen against cost
 HISTORY_PAGE_INTERVAL_S = 60
+# An unreadable entry not met for this long counts as gone, as after a read that succeeded, and is quoted in
+# full when it comes back: longer than the usual gap between two reads of an answer (the history page's)
+UNREADABLE_ENTRY_FORGOTTEN_AFTER_S = 2 * HISTORY_PAGE_INTERVAL_S
 # How often the cycle summary is logged at INFO while a job waits or runners are submitted; only the log's length
 CYCLE_SUMMARY_INTERVAL_S = 60
 # While a repository's cycles are stopped, how often the log repeats how long and why; the cause can change

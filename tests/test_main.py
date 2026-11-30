@@ -300,6 +300,62 @@ class RunCycleTest(CycleAgainstFakes):
         self.assertEqual(self.slurm.commands("sbatch"), [])
         self.assertEqual(self.fake.requests_to(GENERATE_JIT_CONFIG), [])
 
+    def test_a_job_without_labels_in_a_new_run_leaves_it_out_for_a_cycle(self):
+        """As GitHub answered on 2026-11-25, 2 s after creating the run: the daemon exited with KeyError."""
+        self.fake.script(
+            NEWEST_RUNS,
+            Reply(200, body=runs_answer(run(2, "queued"), run(1, "in_progress"))),
+        )
+        self.jobs()
+        no_labels = job(21, "queued", [MEDIUM])
+        del no_labels["labels"]
+        self.fake.script(
+            jobs_path(2),
+            Reply(200, body=jobs_answer(no_labels)),
+            Reply(200, body=jobs_answer(job(21, "queued", [MEDIUM]))),
+        )
+        with self.assertLogs("demand", level="WARNING") as logs:
+            memory = self.cycle(empty_memory())
+        self.assertIn("Left run 2 out of this cycle", logs.output[0])
+        self.assertEqual(self.submitted_size_labels(), [])
+        self.assertEqual(memory.watched_run_ids, {1, 2})
+
+        self.cycle(memory, now=NOW + 5)
+        self.assertEqual(self.submitted_size_labels(), [MEDIUM])
+
+    def test_a_finished_run_of_unknown_attempt_is_remembered_and_leaves_next_cycle(
+        self,
+    ):
+        self.fake.script(NEWEST_RUNS, Reply(200, body=runs_answer()))
+        finished = job(11, "completed", [MEDIUM])
+        del finished["run_attempt"]
+        self.jobs(finished)
+        self.fake.script(run_path(1), Reply(200, body=run(1, "completed")))
+        memory = replace(memory_with(NO_LAUNCH_RECORDS), watched_run_ids={1})
+        memory = self.cycle(memory)
+        self.assertEqual(
+            (memory.watched_run_ids, memory.runs_seen_finished), ({1}, {1})
+        )
+        memory = self.cycle(memory, now=NOW + 5)
+        self.assertEqual(
+            (memory.watched_run_ids, memory.runs_seen_finished), (set(), set())
+        )
+
+    def test_a_runners_list_with_one_of_ours_it_cannot_read_changes_nothing(self):
+        # Would be cancelled
+        self.add_runner("PENDING", status=None, started_ago_s=A_DAY)
+        self.jobs(job(1, "queued", [MEDIUM]))
+        name = self.add_runner("RUNNING", "online")
+        del self.runners[-1]["busy"]
+        with self.assertRaises(GitHubUnavailable) as raised:
+            self.cycle(empty_memory())
+        self.assertIn(f"our runner {name} (id ", str(raised.exception))
+        self.assertIn("without 'busy'", str(raised.exception))
+
+        self.assertEqual(self.slurm.commands("scancel"), [])
+        self.assertEqual(self.slurm.commands("sbatch"), [])
+        self.assertEqual(self.fake.requests_to(GENERATE_JIT_CONFIG), [])
+
     def test_a_runners_list_that_holds_a_null_changes_nothing(self):
         # Would be cancelled
         self.add_runner("PENDING", status=None, started_ago_s=A_DAY)
