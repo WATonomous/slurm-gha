@@ -13,6 +13,7 @@ from config import NEWEST_RUNS_PAGE_SIZE, RERUN_WINDOW_S
 from github_client import (
     PAGE_SIZE,
     GitHubClient,
+    GitHubEntryUnreadable,
     GitHubNotFound,
     GitHubUnavailable,
     extract_list_of_objects,
@@ -94,18 +95,33 @@ def read_latest_jobs(
     github: GitHubClient, repo_api_base_url: str, run_ids: set[int]
 ) -> dict[int, list[dict]]:
     """Each run's latest-attempt jobs (filter=latest, all pages); none for a run GitHub no longer has (404);
-    a run whose read failed otherwise is left out."""
+    a run whose read failed otherwise is left out, and a page with an unreadable entry is quoted in the log."""
     jobs_by_run = {}
     for run_id in sorted(run_ids):
         try:
             jobs_by_run[run_id] = github.get_all_pages(
-                f"{repo_api_base_url}/actions/runs/{run_id}/jobs?filter=latest", "jobs"
+                f"{repo_api_base_url}/actions/runs/{run_id}/jobs?filter=latest",
+                "jobs",
+                problem_reading_job,
             )
         except GitHubNotFound:
             jobs_by_run[run_id] = []
+        except GitHubEntryUnreadable as e:
+            logger.warning(f"Left run {run_id} out of this cycle: {e}")
+            github.log_unreadable_page(e)
         except GitHubUnavailable as e:
             logger.warning(f"Left run {run_id} out of this cycle: {e}")
     return jobs_by_run
+
+
+def problem_reading_job(job: dict) -> str | None:
+    """Pure: the error demand_from_jobs would end on at this job, or None. GitHub has listed a job without
+    its labels in a run it had just created."""
+    try:
+        demand_from_jobs({0: [job]})
+    except Exception as error:
+        return f"{type(error).__name__}: {error}"
+    return None
 
 
 def stop_watching_finished_runs(

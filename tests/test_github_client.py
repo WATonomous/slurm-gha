@@ -1,6 +1,10 @@
 """github_client without GitHub: the pure functions by table, the client against a local fake server."""
 
+import base64
+import gzip
+import hashlib
 import json
+import re
 import socket
 import threading
 import time
@@ -17,10 +21,15 @@ from config import (
     MIN_SECONDS_BETWEEN_WRITES,
 )
 from github_client import (
+    MOST_QUOTED_PAGE_PARTS,
+    QUOTE_A_PAGE_EVERY_S,
     GitHubClient,
+    GitHubEntryUnreadable,
     GitHubNotFound,
     GitHubUnavailable,
     RateLimitWindow,
+    accept_any_object,
+    answer_id_from,
     classify_response,
     next_cycle_delay_s,
     stop_duration_s,
@@ -309,6 +318,16 @@ def answer_304_to(etag, body, extra_headers=None):
     return reply
 
 
+def page_quoted_in(log_lines):
+    """The bytes of the one page quoted in these log lines, restored as the README says to."""
+    parts = {}
+    for line in log_lines:
+        part = re.search(r"base64, part (\d+) of (\d+): ([A-Za-z0-9+/=]*)$", line)
+        if part:
+            parts[int(part[1])] = part[3]
+    return gzip.decompress(base64.b64decode("".join(parts[n] for n in sorted(parts))))
+
+
 class FakeClock:
     """Stands in for github_client's time module: time passes only when the client sleeps or a test moves it."""
 
@@ -471,9 +490,148 @@ class GitHubClientTest(unittest.TestCase):
         self.fake.script(
             "/jobs?per_page=100", Reply(200, body={"jobs": [{"id": 1}, None]})
         )
-        with self.assertRaises(GitHubUnavailable) as raised:
+        with self.assertRaises(GitHubEntryUnreadable) as raised:
             self.github.get_all_pages(self.url("/jobs"), "jobs")
-        self.assertIn("is not an object", str(raised.exception))
+        self.assertIn(
+            "entry 2 of 2 in the 'jobs' list cannot be read: it is not an object",
+            str(raised.exception),
+        )
+        self.assertIsNone(raised.exception.entry)
+
+    def test_a_list_with_an_entry_the_caller_names_a_problem_for_raises(self):
+        self.fake.script(
+            "/jobs?per_page=100",
+            Reply(200, body={"jobs": [{"id": 1, "labels": []}, {"id": 2}]}),
+        )
+        with self.assertRaises(GitHubEntryUnreadable) as raised:
+            self.github.get_all_pages(
+                self.url("/jobs"),
+                "jobs",
+                lambda entry: None if "labels" in entry else "no labels",
+            )
+        self.assertIn(
+            "entry 2 of 2 in the 'jobs' list cannot be read: no labels",
+            str(raised.exception),
+        )
+        self.assertEqual(raised.exception.entry, {"id": 2})
+
+    def read_an_unreadable_page_and_log_it(
+        self, problem_reading_entry=accept_any_object
+    ):
+        self.github.start_cycle()
+        with self.assertRaises(GitHubEntryUnreadable) as raised:
+            self.github.get_all_pages(self.url("/jobs"), "jobs", problem_reading_entry)
+        self.github.log_unreadable_page(raised.exception)
+        return raised.exception
+
+    def test_the_page_of_an_unreadable_entry_is_quoted_as_github_sent_it(self):
+        sent = b'{"total_count": 2,\n "jobs": [{"id": 1}, null]}'
+        self.fake.script(
+            "/jobs?per_page=100",
+            Reply(200, {"x-github-request-id": "AB12:34CD"}, sent),
+        )
+        with self.assertLogs("github_client", level="WARNING") as logs:
+            self.read_an_unreadable_page_and_log_it()
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("entry 2 of 2 in the 'jobs' list", logs.output[0])
+        self.assertIn("x-github-request-id AB12:34CD, date ", logs.output[0])
+        self.assertTrue(logs.output[0].endswith("the entry: null"))
+        self.assertIn("x-github-request-id AB12:34CD, date ", logs.output[1])
+        self.assertEqual(page_quoted_in(logs.output), sent)
+
+    def test_an_unreadable_entry_on_a_later_page_names_and_quotes_that_page(self):
+        page_2 = self.url("/jobs?per_page=100&page=2")
+        self.fake.script(
+            "/jobs?per_page=100",
+            Reply(200, {"Link": f'<{page_2}>; rel="next"'}, {"jobs": [{"id": 1}]}),
+        )
+        sent = b'{"jobs": [{"id": 2}, 3]}'
+        self.fake.script(
+            "/jobs?per_page=100&page=2",
+            Reply(200, {"x-github-request-id": "PAGE:2"}, sent),
+        )
+        with self.assertLogs("github_client", level="WARNING") as logs:
+            error = self.read_an_unreadable_page_and_log_it()
+        self.assertIn(f"GET {page_2}: entry 2 of 2", str(error))
+        self.assertIn("x-github-request-id PAGE:2", logs.output[0])
+        self.assertTrue(logs.output[0].endswith("the entry: 3"))
+        self.assertEqual(page_quoted_in(logs.output), sent)
+
+    def test_a_long_page_is_quoted_in_parts_that_fit_a_log_line(self):
+        digests = [hashlib.sha256(str(n).encode()).hexdigest() for n in range(400)]
+        sent = json.dumps({"jobs": [*digests, None]}).encode()
+        self.fake.script("/jobs?per_page=100", Reply(200, body=sent))
+        with self.assertLogs("github_client", level="WARNING") as logs:
+            self.read_an_unreadable_page_and_log_it()
+        self.assertGreater(len(logs.output), 2)
+        self.assertLess(max(len(line) for line in logs.output), 16 * 1024)
+        self.assertEqual(page_quoted_in(logs.output), sent)
+
+    def test_a_page_too_long_to_quote_is_cut_off_and_says_how_many_parts_it_has(self):
+        digests = [hashlib.sha512(str(n).encode()).hexdigest() for n in range(1500)]
+        sent = json.dumps({"jobs": [*digests, None]}).encode()
+        self.fake.script("/jobs?per_page=100", Reply(200, body=sent))
+        with self.assertLogs("github_client", level="WARNING") as logs:
+            self.read_an_unreadable_page_and_log_it()
+        self.assertEqual(len(logs.output), 1 + MOST_QUOTED_PAGE_PARTS)
+        whole = re.search(r"part 10 of (\d+): ", logs.output[-1])
+        self.assertGreater(int(whole[1]), MOST_QUOTED_PAGE_PARTS)
+
+    def test_a_long_entry_and_a_long_problem_are_cut_to_fit_a_log_line(self):
+        self.fake.script(
+            "/jobs?per_page=100",
+            Reply(200, body={"jobs": [{"name": "n" * 100_000}]}),
+        )
+        with self.assertLogs("github_client", level="WARNING") as logs:
+            error = self.read_an_unreadable_page_and_log_it(lambda entry: "p" * 100_000)
+        self.assertEqual(error.problem, "p" * 200)
+        self.assertLess(len(str(error)), 1024)
+        self.assertTrue(logs.output[0].endswith("n ..."))
+        self.assertLess(max(len(line) for line in logs.output), 16 * 1024)
+
+    def test_an_answer_is_quoted_once_and_a_page_with_the_same_problem_once_an_hour(
+        self,
+    ):
+        def answer(request_id, body):
+            headers = {"ETag": f'"{request_id}"', "x-github-request-id": request_id}
+            return Reply(200, headers, body)
+
+        self.fake.script(
+            "/jobs?per_page=100",
+            answer("FIRST", {"jobs": [None]}),
+            Reply(304, {"x-github-request-id": "A-304"}),
+            Reply(304, {"x-github-request-id": "A-304"}),
+            answer("SECOND", {"jobs": [None, None]}),
+            answer("THIRD", {"jobs": [None]}),
+            answer("FOURTH", {"jobs": [{"id": 1}]}),
+        )
+
+        def lines_logged_by_the_next_read(problem_reading_entry=accept_any_object):
+            before = len(logs.output)
+            self.read_an_unreadable_page_and_log_it(problem_reading_entry)
+            return logs.output[before:]
+
+        with self.assertLogs("github_client", level="WARNING") as logs:
+            self.assertEqual(len(lines_logged_by_the_next_read()), 2)
+            self.assertEqual(lines_logged_by_the_next_read(), [])
+            self.clock.now += QUOTE_A_PAGE_EVERY_S
+            # still the first answer, from the stored page
+            self.assertEqual(lines_logged_by_the_next_read(), [])
+            second = lines_logged_by_the_next_read()
+            self.assertEqual(lines_logged_by_the_next_read(), [])
+            fourth = lines_logged_by_the_next_read(lambda entry: "no labels")
+        for line in logs.output[:2]:
+            self.assertIn("x-github-request-id FIRST", line)
+        self.assertEqual(len(second), 2)
+        self.assertIn("x-github-request-id SECOND", second[0])
+        self.assertEqual(len(fourth), 2)
+        self.assertIn("x-github-request-id FOURTH", fourth[0])
+        self.assertIn("cannot be read: no labels", fourth[0])
+
+    def test_an_answer_without_the_headers_that_name_it_says_so(self):
+        self.assertEqual(
+            answer_id_from({}), "x-github-request-id missing, date missing"
+        )
 
     def test_a_stored_list_with_a_null_entry_fails_until_github_sends_another(self):
         with_a_null = answer_304_to('"v1"', {"jobs": [{"id": 1}, None]})

@@ -879,9 +879,28 @@ class ReadEveryRunThenSubmitTest(CycleAgainstFakes):
     ):
         self.jobs_of(2, job(20, "queued", [MEDIUM]), None)
         self.jobs_of(1, *(job(10 + i, "queued", [MEDIUM]) for i in range(2)))
-        with self.assertLogs("demand", level=logging.WARNING) as logs:
+        with (
+            self.assertLogs("demand", level=logging.WARNING) as logs,
+            self.assertLogs("github_client", level=logging.WARNING) as quoted,
+        ):
             self.cycle(memory_with(usable_on("delta-slurm1", MEDIUM)))
         self.assertIn("Left run 2 out of this cycle", logs.output[0])
+        self.assertTrue(quoted.output[0].endswith("the entry: null"))
+        self.assertEqual(self.submitted_size_labels(), [MEDIUM] * 2)
+
+    def test_a_job_without_its_labels_leaves_that_run_out_and_the_cycle_goes_on(self):
+        without_labels = job(21, "queued", [MEDIUM])
+        del without_labels["labels"]
+        self.jobs_of(2, job(20, "queued", [MEDIUM]), without_labels)
+        self.jobs_of(1, *(job(10 + i, "queued", [MEDIUM]) for i in range(2)))
+        with (
+            self.assertLogs("demand", level=logging.WARNING) as logs,
+            self.assertLogs("github_client", level=logging.WARNING) as quoted,
+        ):
+            self.cycle(memory_with(usable_on("delta-slurm1", MEDIUM)))
+        self.assertIn("Left run 2 out of this cycle", logs.output[0])
+        self.assertIn("KeyError: 'labels'", logs.output[0])
+        self.assertIn('the entry: {"id": 21', quoted.output[0])
         self.assertEqual(self.submitted_size_labels(), [MEDIUM] * 2)
 
     def test_launch_evidence_is_weighed_even_with_no_run_to_read(self):
