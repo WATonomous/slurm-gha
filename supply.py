@@ -14,6 +14,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import Enum
 
 from config import (
@@ -24,7 +25,14 @@ from config import (
     SLURM_OUTPUT_PATH,
 )
 from cycle_summary import SPENT
-from github_client import GitHubClient, GitHubUnavailable
+from github_client import (
+    GitHubClient,
+    GitHubUnavailable,
+    is_integer,
+    read_boolean_field,
+    read_integer_field,
+    read_string_field,
+)
 from node_rule import Submission
 from plan import FINISHED_STATES, Allocation, RunnerRegistration
 from runner_size_config import (
@@ -97,6 +105,18 @@ class GitHubGaveNoUsableRunner(Exception):
     def __init__(self, runner_name: str, why: str):
         super().__init__(why)
         self.runner_name = runner_name
+
+
+@dataclass(frozen=True)
+class CreatedRunner:
+    """GitHub's answer to generate-jitconfig. It holds the runner's secret, so it is never quoted, not even
+    in part, as the readers of other answers quote theirs."""
+
+    # runner.id, an integer, for deleting the registration; None when the answer has none
+    runner_id: int | None
+    # encoded_jit_config, if a non-empty string of printable ASCII, as base64 is: what an environment
+    # variable can carry to sbatch; None otherwise
+    jit_config: str | None = field(repr=False)
 
 
 class AfterFailedSbatch(Enum):
@@ -207,34 +227,37 @@ def read_our_registrations(
     clock: Callable[[], float] = time.time,
 ) -> dict[str, RunnerRegistration]:
     """Our runner registrations, by name, from every page of the runners list, each stamped with clock()
-    after the last page: no later than that, it was as shown. Raises GitHubUnavailable, also for one of
-    ours without a runner id."""
-    runners = github.get_all_pages(f"{repo_api_base_url}/actions/runners", "runners")
+    after the last page: no later than that, it was as shown. Raises GitHubUnavailable, also for an entry
+    parse_registration cannot read."""
+    url = f"{repo_api_base_url}/actions/runners"
+    runners = github.get_all_pages(url, "runners")
     listed_at = clock()
     registrations = {}
     for runner in runners:
-        registration = parse_registration(runner, runner_name_prefix, listed_at)
+        registration = parse_registration(
+            runner, runner_name_prefix, listed_at, f"GET {url}"
+        )
         if registration is not None:
             registrations[registration.runner_name] = registration
     return registrations
 
 
 def parse_registration(
-    runner: dict, runner_name_prefix: str, listed_at: float
+    runner: dict, runner_name_prefix: str, listed_at: float, request: str
 ) -> RunnerRegistration | None:
-    """Pure: one entry of the runners list; None unless its name has our prefix. GitHubUnavailable for one
-    of ours without a runner id, which could not be deleted."""
-    runner_name = runner.get("name") or ""
+    """Pure: one entry of the runners list; None unless its name has our prefix. Required: name (a string)
+    of every runner; id (an integer, which DELETE takes), status (a string) and busy (true or false) of one
+    of ours. GitHubUnavailable, carrying the entry, without one of them, or with one of another type."""
+    runner_name = read_string_field(runner, "name", what="a runner", request=request)
     if not runner_name.startswith(runner_name_prefix):
         return None
-    runner_id = runner.get("id")
-    if not isinstance(runner_id, int):
-        raise GitHubUnavailable(f"runners list: {runner_name} has no runner id")
+    ours = f"our runner {runner_name}"
+    status = read_string_field(runner, "status", what=ours, request=request)
     return RunnerRegistration(
-        runner_id=runner_id,
+        runner_id=read_integer_field(runner, "id", what=ours, request=request),
         runner_name=runner_name,
-        is_online=runner.get("status") == "online",
-        is_busy=runner.get("busy") is True,
+        is_online=status == "online",
+        is_busy=read_boolean_field(runner, "busy", what=ours, request=request),
         listed_at=listed_at,
     )
 
@@ -302,14 +325,15 @@ def submit_runner(
             "work_folder": f"/tmp/{runner_name}/_work",
         },
     )
-    jit_config = jit_response.get("encoded_jit_config")
-    if not isinstance(jit_config, str) or not jit_config:
-        why = "GitHub's answer carried no encoded_jit_config to start the runner with"
-        runner = jit_response.get("runner")
-        runner_id = runner.get("id") if isinstance(runner, dict) else None
-        if isinstance(runner_id, int):
+    created = read_created_runner(jit_response)
+    if created.jit_config is None:
+        why = (
+            "GitHub's answer carried no encoded_jit_config to start the runner with"
+            " (a non-empty string of printable ASCII)"
+        )
+        if created.runner_id is not None:
             delete_registration(
-                github, repo_api_base_url, runner_id, runner_name, why=why
+                github, repo_api_base_url, created.runner_id, runner_name, why=why
             )
         else:
             why += "; no runner id to delete its registration by"
@@ -317,7 +341,7 @@ def submit_runner(
     try:
         sbatch_output = run_slurm_command(
             sbatch_command(runner_name, submission, resources),
-            {JIT_CONFIG_VARIABLE: jit_config},
+            {JIT_CONFIG_VARIABLE: created.jit_config},
         )
     except SlurmTimedOut:
         # The request may still be queued in slurmctld, after the squeue that would check for it
@@ -331,12 +355,11 @@ def submit_runner(
             logger.info(f"Submitted {runner_name} for {size_label} although {error}")
             return
         # Otherwise the registration waits a day for a runner that will never start
-        runner_id = (jit_response.get("runner") or {}).get("id")
-        if isinstance(runner_id, int):
+        if created.runner_id is not None:
             delete_registration(
                 github,
                 repo_api_base_url,
-                runner_id,
+                created.runner_id,
                 runner_name,
                 why="sbatch created no job",
             )
@@ -352,6 +375,23 @@ def submit_runner(
     SPENT.runners_submitted += 1
     logger.info(
         f"Submitted {runner_name} for {size_label}{placement}: {sbatch_output.strip()}"
+    )
+
+
+def read_created_runner(answer: dict) -> CreatedRunner:
+    """Pure: what CreatedRunner reads of a generate-jitconfig answer; never raises."""
+    runner = answer.get("runner")
+    runner_id = runner.get("id") if isinstance(runner, dict) else None
+    jit_config = answer.get("encoded_jit_config")
+    usable = (
+        isinstance(jit_config, str)
+        and jit_config != ""
+        and jit_config.isascii()
+        and jit_config.isprintable()
+    )
+    return CreatedRunner(
+        runner_id=runner_id if is_integer(runner_id) else None,
+        jit_config=jit_config if usable else None,
     )
 
 

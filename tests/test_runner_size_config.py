@@ -71,6 +71,10 @@ class GetRunnerResourcesTest(unittest.TestCase):
             "slurm-runner-4cpu-2mempercpu-0:00time",
             "Slurm-Runner-Medium",
             "slurm-runner-4cpu-2mempercpu-gpu",
+            # Anyone who can start a workflow run writes runs-on: too long to size, not an overflow
+            "slurm-runner-1cpu-1mempercpu-0:" + "9" * 311 + "time",
+            "slurm-runner-" + "9" * 5000 + "cpu-1mempercpu",
+            "slurm-runner-1cpu-1mempercpu-" + "9" * 400 + "tmpdisk",
         ):
             with self.subTest(size_label=size_label):
                 self.assertIsNone(get_runner_resources(size_label))

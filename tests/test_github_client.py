@@ -12,6 +12,8 @@ from unittest import mock
 import github_client
 from config import (
     FIRST_WAIT_WITHOUT_RETRY_AFTER_S,
+    LOGGED_ENTRY_MAX_CHARS,
+    LONGEST_WAIT_FROM_HEADERS_S as LONGEST,
     LONGEST_WAIT_WITHOUT_RETRY_AFTER_S,
     MIN_SECONDS_BETWEEN_CYCLES,
     MIN_SECONDS_BETWEEN_WRITES,
@@ -22,6 +24,7 @@ from github_client import (
     GitHubUnavailable,
     RateLimitWindow,
     classify_response,
+    entry_for_log,
     next_cycle_delay_s,
     stop_duration_s,
     wait_github_asks_for_s,
@@ -117,6 +120,26 @@ class WaitGitHubAsksForTest(unittest.TestCase):
             with self.subTest(headers=headers):
                 self.assertEqual(wait_github_asks_for_s(headers, NOW), wait_s)
 
+    def test_a_wait_a_header_names_is_at_most_an_hour(self):
+        rows = [
+            ({"retry-after": "9999999999"}, LONGEST),  # past what time.sleep holds
+            ({"retry-after": str(10 * 365 * 24 * 3600)}, LONGEST),  # years
+            ({"retry-after": "30"}, 30),
+            (rate_limit_headers(0, 999999999999), LONGEST),
+            (rate_limit_headers(0, NOW + 300), 301),
+        ]
+        for headers, wait_s in rows:
+            with self.subTest(headers=headers):
+                self.assertEqual(wait_github_asks_for_s(headers, NOW), wait_s)
+
+    def test_a_header_that_is_not_a_sane_number_is_no_signal(self):
+        for value in ("9" * 400, "-30", "3_0", "²", " 30", "1e3"):
+            with self.subTest(value=value):
+                headers = {**rate_limit_headers(0, NOW + 300), "retry-after": value}
+                headers["x-ratelimit-reset"] = value
+                self.assertIsNone(wait_github_asks_for_s(headers, NOW))
+                self.assertIsNone(update_rate_limit_window(None, headers, NOW))
+
 
 class UpdateRateLimitWindowTest(unittest.TestCase):
     def test_first_reading_opens_a_window(self):
@@ -145,6 +168,17 @@ class UpdateRateLimitWindowTest(unittest.TestCase):
     def test_missing_headers_are_ignored(self):
         window = RateLimitWindow(NOW + 600, 750)
         self.assertEqual(update_rate_limit_window(window, {}, NOW), window)
+
+
+class NextCycleDelayCapTest(unittest.TestCase):
+    def test_a_reset_far_ahead_spreads_over_an_hour_at_most(self):
+        window = update_rate_limit_window(
+            None, rate_limit_headers(1, 999999999999), NOW
+        )
+        self.assertEqual(window, RateLimitWindow(NOW + LONGEST, 1))
+        self.assertEqual(next_cycle_delay_s(5, window, 0.0, NOW), LONGEST)
+        normal = update_rate_limit_window(None, rate_limit_headers(1, NOW + 300), NOW)
+        self.assertEqual(normal, RateLimitWindow(NOW + 300, 1))
 
 
 class NextCycleDelayTest(unittest.TestCase):
@@ -327,6 +361,27 @@ class FakeClock:
         self.now += seconds
 
 
+class EntryForLogTest(unittest.TestCase):
+    def test_an_entry_is_logged_as_github_sent_it_and_cut_after_the_bound(self):
+        self.assertEqual(
+            entry_for_log({"id": 1, "labels": None}), '{"id": 1, "labels": null}'
+        )
+        entry = {"steps": ["x" * LOGGED_ENTRY_MAX_CHARS]}
+        whole = json.dumps(entry)
+        self.assertEqual(
+            entry_for_log(entry),
+            f"{whole[:LOGGED_ENTRY_MAX_CHARS]}... (cut, {len(whole)} characters in all)",
+        )
+        fits = {"name": "x" * (LOGGED_ENTRY_MAX_CHARS - len('{"name": ""}'))}
+        self.assertEqual(entry_for_log(fits), json.dumps(fits))
+
+    def test_an_entry_nested_too_deep_to_show_is_said_so(self):
+        deep = []
+        for _ in range(100000):
+            deep = [deep]
+        self.assertEqual(entry_for_log(deep), "(nested too deep to show)")
+
+
 class GitHubClientTest(unittest.TestCase):
     def setUp(self):
         self.fake = FakeGitHub()
@@ -467,13 +522,57 @@ class GitHubClientTest(unittest.TestCase):
         with self.assertRaises(GitHubUnavailable):
             self.github.get_json(self.url("/html"))
 
+    def test_an_answer_nested_too_deep_is_an_answer_that_cannot_be_read(self):
+        deep = b'{"x": ' + b"[" * 100000 + b"]" * 100000 + b"}"
+        self.fake.script("/deep", Reply(200, {}, deep))
+        self.fake.script("/deep-error", Reply(500, {}, deep))
+        with self.assertRaises(GitHubUnavailable) as raised:
+            self.github.get_json(self.url("/deep"))
+        self.assertIn("not JSON", str(raised.exception))
+        with self.assertRaises(GitHubUnavailable) as raised:
+            self.github.get_json(self.url("/deep-error"))
+        self.assertIn("HTTP 500", str(raised.exception))
+
+    def test_a_wait_beyond_an_hour_is_logged_and_cut_to_an_hour(self):
+        self.fake.script(
+            "/stop", Reply(429, {"retry-after": "9999999999"}, {"message": "slow"})
+        )
+        with self.assertLogs("github_client", level="WARNING") as logs:
+            with self.assertRaises(GitHubUnavailable) as raised:
+                self.github.get_json(self.url("/stop"))
+        self.assertIn(f"no requests for {LONGEST} s", str(raised.exception))
+        self.assertIn("a wait of 9999999999 s", logs.output[0])
+        self.assertLessEqual(self.github.seconds_until_next_cycle(NOW), LONGEST)
+
+    def test_a_reset_far_ahead_on_an_answer_never_stalls_the_cycles(self):
+        headers = rate_limit_headers(1, 999999999999)
+        self.fake.script("/far", Reply(200, headers, {"id": 1}))
+        with self.assertLogs("github_client", level="WARNING"):
+            self.github.get_json(self.url("/far"))
+        self.assertLessEqual(self.github.seconds_until_next_cycle(NOW), LONGEST)
+
+    def test_rate_limit_headers_that_are_not_sane_numbers_are_ignored(self):
+        huge = "9" * 400
+        headers = {"x-ratelimit-remaining": huge, "x-ratelimit-reset": huge}
+        self.fake.script("/huge", Reply(200, headers, {"id": 1}))
+        self.fake.script("/odd", Reply(200, {"x-ratelimit-remaining": "²"}, {"id": 1}))
+        self.fake.script(
+            "/stop", Reply(429, {"retry-after": huge}, {"message": "slow"})
+        )
+        self.assertEqual(self.github.get_json(self.url("/huge")), {"id": 1})
+        self.assertEqual(self.github.get_json(self.url("/odd")), {"id": 1})
+        self.assertIsNone(self.github.rate_limit_window)
+        with self.assertRaises(GitHubUnavailable):
+            self.github.get_json(self.url("/stop"))
+        self.assertGreater(self.github.seconds_until_next_cycle(NOW), 0)
+
     def test_a_list_with_an_entry_that_is_not_an_object_raises(self):
         self.fake.script(
             "/jobs?per_page=100", Reply(200, body={"jobs": [{"id": 1}, None]})
         )
         with self.assertRaises(GitHubUnavailable) as raised:
             self.github.get_all_pages(self.url("/jobs"), "jobs")
-        self.assertIn("is not an object", str(raised.exception))
+        self.assertIn("is not an object: null", str(raised.exception))
 
     def test_a_stored_list_with_a_null_entry_fails_until_github_sends_another(self):
         with_a_null = answer_304_to('"v1"', {"jobs": [{"id": 1}, None]})

@@ -31,6 +31,7 @@ from plan import (
 from runner_size_config import RunnerResources
 from supply import (
     JIT_CONFIG_VARIABLE,
+    CreatedRunner,
     SlurmTimedOut,
     SbatchLeftNoJob,
     SlurmUnavailable,
@@ -41,6 +42,7 @@ from supply import (
     parse_registration,
     parse_squeue_line,
     read_our_allocations,
+    read_created_runner,
     read_our_registrations,
     sbatch_command,
     narrow_pending_exclusions,
@@ -660,17 +662,95 @@ class ParseRegistrationTest(unittest.TestCase):
                 RunnerRegistration(7, f"{PREFIX}a", True, True, 5.0),
             ),
             (runner("slurm-trpro-slurm2-749139"), None),
-            ({"id": 8}, None),
+            # Only the name of a runner that is not ours is read
+            ({"name": "slurm-trpro-slurm2-749139"}, None),
         ]
         for entry, registration in rows:
             with self.subTest(entry=entry):
-                self.assertEqual(parse_registration(entry, PREFIX, 5.0), registration)
+                self.assertEqual(
+                    parse_registration(entry, PREFIX, 5.0, "GET runners"), registration
+                )
 
-    def test_one_of_ours_without_a_runner_id_cannot_be_read(self):
-        entry = runner(f"{PREFIX}a")
-        del entry["id"]
-        with self.assertRaises(GitHubUnavailable):
-            parse_registration(entry, PREFIX, 5.0)
+    def test_a_runner_without_a_field_it_needs_or_with_another_type_cannot_be_read(
+        self,
+    ):
+        rows = [
+            # (field, value or None to leave it out, what the error says)
+            ("name", None, "a runner (id 7) without 'name' (a string)"),
+            ("name", 7, "a runner (id 7) whose 'name' is not a string"),
+            ("id", None, f"our runner {PREFIX}a without 'id' (an integer)"),
+            ("id", "7", f"our runner {PREFIX}a whose 'id' is not an integer"),
+            ("id", True, f"our runner {PREFIX}a whose 'id' is not an integer"),
+            (
+                "status",
+                None,
+                f"our runner {PREFIX}a (id 7) without 'status' (a string)",
+            ),
+            (
+                "status",
+                1,
+                f"our runner {PREFIX}a (id 7) whose 'status' is not a string",
+            ),
+            (
+                "busy",
+                None,
+                f"our runner {PREFIX}a (id 7) without 'busy' (true or false)",
+            ),
+            (
+                "busy",
+                "false",
+                f"our runner {PREFIX}a (id 7) whose 'busy' is not true or false",
+            ),
+        ]
+        for field, value, message in rows:
+            with self.subTest(field=field, value=value):
+                entry = runner(f"{PREFIX}a")
+                if value is None:
+                    del entry[field]
+                else:
+                    entry[field] = value
+                with self.assertRaises(GitHubUnavailable) as raised:
+                    parse_registration(entry, PREFIX, 5.0, "GET runners")
+                self.assertEqual(
+                    str(raised.exception),
+                    f"GET runners: {message}: {json.dumps(entry)}",
+                )
+
+    def test_a_runner_that_is_not_ours_needs_only_its_name(self):
+        for field in ("id", "status", "busy"):
+            with self.subTest(field=field):
+                entry = runner("slurm-trpro-slurm2-749139")
+                entry[field] = None
+                self.assertIsNone(parse_registration(entry, PREFIX, 5.0, "GET runners"))
+
+
+class ReadCreatedRunnerTest(unittest.TestCase):
+    def test_the_runner_id_is_an_integer_of_an_object_and_never_true(self):
+        rows = [
+            ({"id": 9}, 9),
+            ({"id": True}, None),
+            ({"id": "9"}, None),
+            ([{"id": 9}], None),
+            (5, None),
+            (True, None),
+            ("x", None),
+            (None, None),
+        ]
+        for runner, runner_id in rows:
+            with self.subTest(runner=runner):
+                answer = {"runner": runner, "encoded_jit_config": JIT_CONFIG}
+                self.assertEqual(
+                    read_created_runner(answer), CreatedRunner(runner_id, JIT_CONFIG)
+                )
+
+    def test_the_config_is_one_an_environment_variable_can_carry(self):
+        for config in (None, "", 7, ["x"], "a\u0000b", "a\ud800b", "a\nb", "é"):
+            with self.subTest(config=config):
+                answer = {"runner": {"id": 9}, "encoded_jit_config": config}
+                self.assertIsNone(read_created_runner(answer).jit_config)
+
+    def test_the_record_never_shows_the_config(self):
+        self.assertNotIn(JIT_CONFIG, repr(CreatedRunner(9, JIT_CONFIG)))
 
 
 class PhaseFromSqueueAndRunnersTest(unittest.TestCase):
@@ -726,7 +806,9 @@ class PhaseFromSqueueAndRunnersTest(unittest.TestCase):
             with self.subTest(squeue_line=squeue_line, runner=entry):
                 allocation = parse_squeue_line(squeue_line, PREFIX)
                 registration = (
-                    None if entry is None else parse_registration(entry, PREFIX, now)
+                    None
+                    if entry is None
+                    else parse_registration(entry, PREFIX, now, "GET runners")
                 )
                 self.assertEqual(
                     phase_of_allocation(allocation, registration, now), phase
@@ -1114,6 +1196,37 @@ class GitHubSideTest(unittest.TestCase):
 
     def deletes(self):
         return [path for method, path, _ in self.fake.received if method == "DELETE"]
+
+    def test_a_config_slurm_cannot_be_given_is_deleted_and_never_shown(self):
+        self.fake.script(f"{REPO}/actions/runners/9", Reply(204, body=None))
+        for config in (f"{JIT_CONFIG}\u0000", f"{JIT_CONFIG}\ud800", f"{JIT_CONFIG}\n"):
+            with self.subTest(config=config):
+                self.fake.received.clear()
+                self.jit_config_reply(
+                    {"runner": {"id": 9}, "encoded_jit_config": config}
+                )
+                with self.assertLogs(level=logging.DEBUG) as logs:
+                    with self.assertRaises(GitHubGaveNoUsableRunner) as raised:
+                        submit_runner(self.github, self.repo, PREFIX, ANYWHERE)
+                self.assertEqual(self.deletes(), [f"{REPO}/actions/runners/9"])
+                self.assertEqual(self.slurm.calls, [])
+                self.assertNotIn(JIT_CONFIG, str(raised.exception))
+                self.assertFalse(any(JIT_CONFIG in line for line in logs.output))
+
+    def test_a_runner_that_is_not_an_object_after_a_failed_sbatch_deletes_nothing(self):
+        self.slurm.failing_commands.add("sbatch")
+        for runner in ([{"id": 9}], 5, True, "x", {"id": True}):
+            with self.subTest(runner=runner):
+                self.fake.received.clear()
+                self.jit_config_reply(
+                    {"runner": runner, "encoded_jit_config": JIT_CONFIG}
+                )
+                with self.assertLogs(level=logging.DEBUG) as logs:
+                    with self.assertRaises(SbatchLeftNoJob) as raised:
+                        submit_runner(self.github, self.repo, PREFIX, ANYWHERE)
+                self.assertEqual(self.deletes(), [])
+                self.assertNotIn(JIT_CONFIG, str(raised.exception))
+                self.assertFalse(any(JIT_CONFIG in line for line in logs.output))
 
     def test_a_sbatch_that_left_no_job_deletes_the_registration_made_for_it(self):
         self.jit_config_reply()

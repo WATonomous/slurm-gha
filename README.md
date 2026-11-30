@@ -45,6 +45,16 @@ talks to Slurm and to GitHub's runner endpoints, `demand.py` reads the waiting j
 paces and retries GitHub requests. Everything the daemon remembers is a cache: after a restart it reads the
 state again and is careful (one runner per size) until it sees where each size works.
 
+GitHub's answers are read where they enter the daemon, each entry into what the rest of it uses: in
+`demand.py` a `Job`, a `Run`, or the ids of runs to watch; in `supply.py` a `RunnerRegistration` or a
+`CreatedRunner`. A field is required only where it is used, as each definition says. An entry without such a
+field, or with it of another type, cannot be read. A run list leaves that entry out and uses the rest: demand
+is a lower bound. A run's job list fails as a whole, so the run is left out of the cycle and stays watched,
+and a runners list stops the repository's cycle before anything is changed: supply is never guessed.
+`run_attempt`, which GitHub's description makes optional, is never required: where it is missing or not an
+integer the attempt is unknown, and a finished run is dropped only once seen finished in two cycles in a
+row. The create-runner answer holds the runner's secret and is never quoted.
+
 ## Operating it
 
 **Pause CI:** `kubectl -n gha-slurm scale deployment gha-slurm --replicas=0`, and `--replicas=1` to resume.
@@ -86,6 +96,19 @@ job looks the same to the daemon.
   cycles: ...` every 10 minutes while it lasts (or `cycles still stopped, now GitHub|Slurm cannot be read`),
   and `cycles recovered after N s and M failed cycles; the last: ...` (INFO). Nothing is submitted or
   cancelled while a read fails.
+
+Reading GitHub logs without the repository (WARNING): `Could not read the newest runs: ...`, `Could not
+list the queued runs: ...` (or `in_progress`), `Could not read page N of the run history: ...`, `Left run N out
+of this cycle: ...`, `Still watching run N, could not read it: ...`, and `Left out an entry of the newest runs:
+...` (or of the queued runs, the in_progress runs, page N of the run history). When an entry was the cause, the
+line names it (with its id when that reads) and the field, and quotes the entry as GitHub sent it, cut after
+8,000 characters: `Left run N out of this cycle: GET <url>: a queued job (id 21) without 'labels' (a list, a
+single label a string): {"id": 21, "status": "queued", ...}`. The same problem with the same entry id is
+quoted again after 10 minutes, or once it has not come for 2 minutes; in between the line ends `(the entry is
+quoted N s earlier)`. The runners list's entries read the same way into the `cycles stopped, GitHub cannot be
+read` line. `GET <url>: GitHub's headers name a wait of N s, longer than its rate-limit window; waiting at most
+3600 s` (WARNING, at most every 10 minutes): a `retry-after` or `x-ratelimit-reset` beyond an hour, which the
+daemon cuts to an hour.
 
 One line covers every repository: `Last 61 s: 3 cycles, longest 26.0 s; GitHub reads 12.2 s, GitHub writes 3.5 s +
 9.0 s spacing, Slurm 5.0 s, pause 14.0 s, other 2.2 s; 38 reads (19 charged), 18 writes; 18 runners submitted;
