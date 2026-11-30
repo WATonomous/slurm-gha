@@ -5,10 +5,12 @@ from get_json, every page from get_all_pages) or raises GitHubUnavailable, never
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import requests
@@ -26,6 +28,11 @@ from cycle_summary import SPENT
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 100  # the most items GitHub returns per page of a list
+QUOTE_A_PAGE_EVERY_S = 3600  # a list that stays unreadable is read again every cycle
+QUOTED_PROBLEM_CHARS = 200
+QUOTED_ENTRY_CHARS = 4000
+QUOTED_PAGE_PART_CHARS = 12_000  # the kubelet splits a log line at 16 KiB
+MOST_QUOTED_PAGE_PARTS = 10  # a page of 100 jobs with their steps takes 8
 
 
 class GitHubUnavailable(Exception):
@@ -34,6 +41,22 @@ class GitHubUnavailable(Exception):
 
 class GitHubNotFound(GitHubUnavailable):
     """GitHub answered 404: the resource is gone, or this token may not see it."""
+
+
+class GitHubEntryUnreadable(GitHubUnavailable):
+    """A list GitHub sent holds an entry that cannot be read: the entry as parsed, the problem with it, and,
+    when get_all_pages raises it, the page that held it."""
+
+    def __init__(self, message: str, entry: object, problem: str) -> None:
+        super().__init__(message)
+        self.entry = entry
+        self.problem = problem
+        self.page: PageAsSent | None = None
+
+
+def accept_any_object(entry: dict) -> None:
+    """Pure: the check of a caller that needs nothing of an entry but that it is an object."""
+    return None
 
 
 @dataclass(frozen=True)
@@ -51,6 +74,17 @@ class StoredPage:
     etag: str
     content: bytes
     next_page_url: str | None
+    answer_id: str
+
+
+@dataclass(frozen=True)
+class PageAsSent:
+    """One page's bytes as GitHub sent them, and the answer_id of the answer that carried them (for a 304,
+    the earlier answer)."""
+
+    url: str
+    content: bytes
+    answer_id: str
 
 
 class GitHubClient:
@@ -67,6 +101,9 @@ class GitHubClient:
         self._last_write_started_at = 0.0  # time.monotonic()
         self._pages_this_cycle: dict[str, StoredPage] = {}
         self._pages_last_cycle: dict[str, StoredPage] = {}
+        self._last_page: PageAsSent | None = None
+        # By page URL and problem: the answer last quoted for it, and when (time.monotonic())
+        self._pages_quoted: dict[tuple[str, str], tuple[str, float]] = {}
         self._session = requests.Session()
         # Identical on every request: GitHub answers 304 only to an identical request
         self._session.headers.update(
@@ -92,17 +129,62 @@ class GitHubClient:
         body, _ = self.get_page(url)
         return body
 
-    def get_all_pages(self, url: str, items_key: str) -> list[dict]:
-        """get_json on every page (Link rel="next"); the objects listed under items_key, concatenated."""
+    def get_all_pages(
+        self,
+        url: str,
+        items_key: str,
+        problem_reading_entry: Callable[[dict], str | None] = accept_any_object,
+    ) -> list[dict]:
+        """get_json on every page (Link rel="next"); the objects listed under items_key, concatenated, as
+        extract_list_of_objects reads each page. A GitHubEntryUnreadable carries the page that held the entry."""
         if "per_page=" in url:
             raise ValueError(f"{url}: get_all_pages sets per_page itself")
         separator = "&" if "?" in url else "?"
         page_url = f"{url}{separator}per_page={PAGE_SIZE}"
         items = []
         while page_url is not None:
+            request = f"GET {page_url}"
             body, page_url = self.get_page(page_url)
-            items.extend(extract_list_of_objects(body, items_key, f"GET {url}"))
+            try:
+                items.extend(
+                    extract_list_of_objects(
+                        body, items_key, request, problem_reading_entry
+                    )
+                )
+            except GitHubEntryUnreadable as error:
+                error.page = self._last_page
+                raise
         return items
+
+    def log_unreadable_page(self, error: GitHubEntryUnreadable) -> None:
+        """Log the entry of an error get_all_pages raised, then its page as GitHub sent it (the first
+        MOST_QUOTED_PAGE_PARTS parts), each line with what names that answer to GitHub. An answer is quoted
+        once, and a page with the same problem once per QUOTE_A_PAGE_EVERY_S."""
+        page = error.page
+        if page is None:
+            return
+        now = time.monotonic()
+        page_and_problem = page.url, error.problem
+        answer_quoted, quoted_at = self._pages_quoted.get(
+            page_and_problem, ("", float("-inf"))
+        )
+        if answer_quoted == page.answer_id or now - quoted_at < QUOTE_A_PAGE_EVERY_S:
+            return
+        self._pages_quoted[page_and_problem] = page.answer_id, now
+        entry = json.dumps(error.entry)
+        if len(entry) > QUOTED_ENTRY_CHARS:
+            entry = entry[:QUOTED_ENTRY_CHARS] + " ..."
+        logger.warning(f"{error}; {page.answer_id}; the entry: {entry}")
+        encoded = base64.b64encode(gzip.compress(page.content)).decode()
+        parts = [
+            encoded[start : start + QUOTED_PAGE_PART_CHARS]
+            for start in range(0, len(encoded), QUOTED_PAGE_PART_CHARS)
+        ]
+        for number, part in enumerate(parts[:MOST_QUOTED_PAGE_PARTS], start=1):
+            logger.warning(
+                f"{page.answer_id}: the page as GitHub sent it, gzip then base64, "
+                f"part {number} of {len(parts)}: {part}"
+            )
 
     def post_json(self, url: str, body: dict | None = None) -> dict:
         """One write, spaced from the last (_wait_to_write); never retried, body never logged."""
@@ -135,15 +217,18 @@ class GitHubClient:
             if stored is None:
                 raise GitHubUnavailable(f"GET {url}: 304 for a page that is not stored")
             self._pages_this_cycle[url] = stored
+            self._last_page = PageAsSent(url, stored.content, stored.answer_id)
             return _json_object_from(stored.content, f"GET {url}"), stored.next_page_url
 
         body = _json_object_from(response.content, f"GET {url}")
+        answer_id = answer_id_from(response.headers)
+        self._last_page = PageAsSent(url, response.content, answer_id)
         next_page_url = response.links.get("next", {}).get("url")
         self._pages_last_cycle.pop(url, None)
         etag = response.headers.get("ETag")
         if etag:
             self._pages_this_cycle[url] = StoredPage(
-                etag, response.content, next_page_url
+                etag, response.content, next_page_url, answer_id
             )
         else:
             self._pages_this_cycle.pop(url, None)
@@ -342,16 +427,37 @@ def _json_object_from(content: bytes, request: str) -> dict:
     return body
 
 
-def extract_list_of_objects(body: dict, items_key: str, request: str) -> list[dict]:
-    """Pure: body[items_key] if it is a list of JSON objects; GitHubUnavailable otherwise. GitHub has listed a
-    null among the jobs of a run it had just created."""
+def answer_id_from(headers: Mapping[str, str]) -> str:
+    """Pure: what names one answer to GitHub, such as to its support; names in lower case."""
+    request_id = headers.get("x-github-request-id", "missing")
+    return f"x-github-request-id {request_id}, date {headers.get('date', 'missing')}"
+
+
+def extract_list_of_objects(
+    body: dict,
+    items_key: str,
+    request: str,
+    problem_reading_entry: Callable[[dict], str | None] = accept_any_object,
+) -> list[dict]:
+    """Pure: body[items_key]. GitHubUnavailable if body has no such list; GitHubEntryUnreadable at the first
+    entry that is not an object or that problem_reading_entry names a problem for. GitHub has listed a null
+    among the jobs of a run it had just created."""
     items = body.get(items_key)
     if not isinstance(items, list):
         raise GitHubUnavailable(f"{request}: no {items_key!r} list in the answer")
-    if not all(isinstance(item, dict) for item in items):
-        raise GitHubUnavailable(
-            f"{request}: an entry of the {items_key!r} list is not an object"
+    for position, item in enumerate(items, start=1):
+        problem = (
+            problem_reading_entry(item)
+            if isinstance(item, dict)
+            else "it is not an object"
         )
+        if problem is not None:
+            problem = problem[:QUOTED_PROBLEM_CHARS]
+            raise GitHubEntryUnreadable(
+                f"{request}: entry {position} of {len(items)} in the {items_key!r} list cannot be read: {problem}",
+                item,
+                problem,
+            )
     return items
 
 

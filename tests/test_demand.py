@@ -11,6 +11,7 @@ from demand import (
     demand_from_jobs,
     next_history_page,
     epoch_seconds,
+    problem_reading_job,
     read_latest_jobs,
     run_ids_to_watch,
     stop_watching_finished_runs,
@@ -20,7 +21,7 @@ from demand import (
 )
 from config import NEWEST_RUNS_PAGE_SIZE, RERUN_WINDOW_S
 from github_client import GitHubClient, GitHubUnavailable
-from test_github_client import FakeGitHub, Reply, answer_304_to
+from test_github_client import FakeGitHub, Reply, answer_304_to, page_quoted_in
 
 # Saved by gha-queue-wait whenever a run with a waiting job was missing from runs?status=queued:
 # each GitHub answer about that run, cut to a few fields
@@ -182,6 +183,22 @@ class PureFunctionsTest(unittest.TestCase):
         self.assertEqual(run_ids_to_watch(newest, listed), {1, 2, 3, 4, 5, 6})
         self.assertEqual(run_ids_to_watch([], []), set())
 
+    def test_a_job_is_a_problem_exactly_when_demand_from_jobs_would_end_on_it(self):
+        self.assertIsNone(problem_reading_job(job(11, "queued")))
+        self.assertIsNone(problem_reading_job(job(12, "completed", labels=())))
+        without_labels = job(13, "queued")
+        del without_labels["labels"]
+        self.assertEqual(problem_reading_job(without_labels), "KeyError: 'labels'")
+        with self.assertRaises(KeyError):
+            demand_from_jobs({1: [without_labels]})
+        self.assertIn(
+            "TypeError", problem_reading_job({**job(14, "queued"), "labels": None})
+        )
+        self.assertIn(
+            "ValueError",
+            problem_reading_job({**job(15, "queued"), "created_at": "soon"}),
+        )
+
     def test_a_run_list_with_a_null_entry_is_not_read_as_a_run_list(self):
         with self.assertRaises(GitHubUnavailable):
             workflow_runs_in(runs_answer(run(1, "queued"), None), "the-url")
@@ -301,11 +318,34 @@ class ReadingTest(unittest.TestCase):
         self.fake.script(
             jobs_path(2), Reply(200, body=jobs_answer(job(21, "queued"), None))
         )
-        with self.assertLogs("demand", level="WARNING") as logs:
+        with self.assertLogs(level="WARNING") as logs:
             waiting, still_watched = self.cycle({1, 2})
         self.assertEqual(waiting, [11])
         self.assertEqual(still_watched, {1, 2})
         self.assertIn("Left run 2 out of this cycle", logs.output[0])
+        self.assertTrue(logs.output[1].endswith("the entry: null"))
+
+    def test_a_run_with_a_job_without_labels_is_left_out_and_its_page_is_quoted(self):
+        without_labels = job(22, "queued")
+        del without_labels["labels"]
+        without_labels["steps"] = [{"name": "Upload base64, part 1 of 3: artifacts"}]
+        sent = json.dumps(jobs_answer(job(21, "queued"), without_labels)).encode()
+        self.fake.script(jobs_path(1), Reply(200, body=jobs_answer(job(11, "queued"))))
+        self.fake.script(
+            jobs_path(2), Reply(200, {"x-github-request-id": "AB12:34CD"}, sent)
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            waiting, still_watched = self.cycle({1, 2})
+        self.assertEqual(waiting, [11])
+        self.assertEqual(still_watched, {1, 2})
+        left_out, entry, *page = logs.output
+        self.assertIn("Left run 2 out of this cycle", left_out)
+        self.assertIn("entry 2 of 2 in the 'jobs' list cannot be read", left_out)
+        self.assertIn("KeyError: 'labels'", left_out)
+        self.assertIn("x-github-request-id AB12:34CD", entry)
+        self.assertTrue(entry.endswith(f"the entry: {json.dumps(without_labels)}"))
+        self.assertEqual(len(page), 1)
+        self.assertEqual(page_quoted_in(logs.output), sent)
 
     def test_a_run_list_that_holds_a_null_adds_nothing(self):
         self.fake.script(

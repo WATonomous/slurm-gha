@@ -87,6 +87,14 @@ job looks the same to the daemon.
   and `cycles recovered after N s and M failed cycles; the last: ...` (INFO). Nothing is submitted or
   cancelled while a read fails.
 
+**A list entry the daemon cannot read:** GitHub has listed a `null` among the jobs of a run it had just created,
+and a job without its `labels`. The run is left out of that cycle (`Left run N out of this cycle: ... entry 2 of
+71 in the 'jobs' list cannot be read: KeyError: 'labels'`, WARNING) and read again in the next. The lines after
+it keep what GitHub sent: the entry, the answer's `x-github-request-id` and date, and the whole page, gzip then
+base64, in numbered parts. An answer is quoted once, and a page with the same problem at most once an hour; a
+page of more than 10 parts is cut off after the tenth. To restore the page from a saved log:
+`grep '<request id>' <log> | grep -o 'base64, part [0-9]* of [0-9]*: [A-Za-z0-9+/=]*$' | sort -u -k3,3n | sed 's/.*: //' | tr -d '\n' | base64 -d | gunzip`
+
 One line covers every repository: `Last 61 s: 3 cycles, longest 26.0 s; GitHub reads 12.2 s, GitHub writes 3.5 s +
 9.0 s spacing, Slurm 5.0 s, pause 14.0 s, other 2.2 s; 38 reads (19 charged), 18 writes; 18 runners submitted;
 2 jobs queued at the end; rate limit 4512 left at this hour's lowest reading, resets in 41 min` (INFO), about once
