@@ -23,7 +23,7 @@ Words, as the code uses them (for one size):
 - outstanding: a refusal or a failure with no node newer, by submit time, than the size's newest runner
   that took a job.
 - nodeless failure: a failed launch whose squeue record shows no node.
-- in flight: can still take a job (pending, booting or idle, with no evidence), or submitted this cycle.
+- in flight: can still take a job (pending, booting or idle, with no evidence).
 - covering: busy, not yet named on a job, for less than BUSY_COVER_S; it covers one waiting job.
 - retry: a runner pinned to an out node after it went out, or a size's next runner after a nodeless
   failure.
@@ -49,7 +49,7 @@ from plan import (
     Demand,
     Evidence,
     RunnerRegistration,
-    jobs_left_waiting_by_size_label,
+    WaitingJob,
     launch_evidence,
     runner_can_still_take_a_job,
     uncovered_jobs_waiting_past_b_by_size_label,
@@ -139,15 +139,14 @@ def file_launch_evidence(
     demand: Demand,
     runners_covering_a_job: dict[str, int],
     cycle_started_at: float,
-    seen_at: float,
 ) -> LaunchRecords:
     """Pure: launch_evidence for every allocation, oldest submission first, filed under (its node, its
     size) by record_node_evidence. A failure that shows no node is filed under its size by
     record_nodeless_failure, unless it is the FAILED record a refused submission left, and every runner that
     took a job under its size by record_size_took_a_job; oldest first, so a failure older than a runner of
     its size that took a job, filed in the same cycle or any later one, ends up saying nothing. Refused names
-    older than REFUSED_NAMES_KEPT_S are dropped. What squeue and the runners list showed is judged at
-    cycle_started_at, when they were read; what is recorded is stamped seen_at, when this is filed."""
+    older than REFUSED_NAMES_KEPT_S are dropped. Judged and stamped at cycle_started_at, when squeue and the
+    runners list were read: no runner of the cycle is submitted before its evidence is filed."""
     uncovered = uncovered_jobs_waiting_past_b_by_size_label(
         demand, runners_covering_a_job, cycle_started_at
     )
@@ -158,7 +157,7 @@ def file_launch_evidence(
             refused_runner_names={
                 name: refused_at
                 for name, refused_at in record.refused_runner_names.items()
-                if seen_at - refused_at < REFUSED_NAMES_KEPT_S
+                if cycle_started_at - refused_at < REFUSED_NAMES_KEPT_S
             },
         )
         for size_label, record in records.by_size.items()
@@ -188,14 +187,14 @@ def file_launch_evidence(
         if allocation.node is not None:
             key = (allocation.node, size_label)
             by_node_and_size[key] = record_node_evidence(
-                by_node_and_size.get(key), allocation, evidence, seen_at
+                by_node_and_size.get(key), allocation, evidence, cycle_started_at
             )
         elif evidence.failed_to_launch and (
             size_record is None
             or allocation.runner_name not in size_record.refused_runner_names
         ):
             by_size[size_label] = record_nodeless_failure(
-                size_record, allocation.submitted_at, seen_at
+                size_record, allocation.submitted_at, cycle_started_at
             )
     return LaunchRecords(by_node_and_size, by_size)
 
@@ -529,35 +528,23 @@ def plan_submissions(
     demand: Demand,
     records: LaunchRecords,
     runners_covering_a_job: dict[str, int],
-    submitted_this_cycle: list[Submission],
-    planned_at: float,
     cycle_started_at: float,
 ) -> list[Submission]:
-    """Pure: per size label with a job waiting that no runner covers.
-    - Usable somewhere: one pinned runner per node due a retry (rule 2), then the waiting jobs less the
-      unpinned runners that can still take one (this cycle's submissions included), each excluding the
-      nodes out for the size (rule 1).
-    - Usable nowhere: one unpinned runner, only when no unpinned runner of the size can still take a job and
-      next_unpinned_runner_at has come (rules 3 and 5); no pinned runner.
+    """Pure: the cycle's wave, in order_oldest_job_first, per size label with a job waiting that no runner
+    covers. Its runners covering a job, then its unpinned runners that can still take one, are counted
+    against its oldest waiting jobs (jobs_left_for_new_runners); then:
+    - Usable somewhere: a runner for each job left, excluding the nodes out for the size (rule 1), and one
+      pinned runner per node due a retry (rule 2), placed by the size's oldest job left, or by its oldest
+      job no runner covers when none is left.
+    - Usable nowhere: one unpinned runner, for the oldest job left, only when no unpinned runner of the size
+      can still take a job and next_unpinned_runner_at has come (rules 3 and 5); no pinned runner.
     Pinned runners never count as able to take a job, so one pending on a drained node never holds a size
-    back. What squeue and the runners list showed is judged at cycle_started_at, when they were read;
-    which nodes are due, at planned_at."""
-    waiting_jobs_by_size_label = jobs_left_waiting_by_size_label(
-        demand, runners_covering_a_job
-    )
+    back. Everything is judged at cycle_started_at, when squeue and the runners list were read."""
     uncovered = uncovered_jobs_waiting_past_b_by_size_label(
         demand, runners_covering_a_job, cycle_started_at
     )
-    unpinned_in_flight = Counter(
-        submission.size_label
-        for submission in submitted_this_cycle
-        if submission.pinned_node is None
-    )
-    pinned_in_flight = {
-        (submission.pinned_node, submission.size_label)
-        for submission in submitted_this_cycle
-        if submission.pinned_node is not None
-    }
+    unpinned_in_flight = Counter()
+    pinned_in_flight = set()
     for allocation in allocations:
         if not runner_can_still_take_a_job(
             allocation,
@@ -572,48 +559,75 @@ def plan_submissions(
         else:
             pinned_in_flight.add((allocation.pinned_node, allocation.size_label))
 
-    submissions = []
+    waiting_jobs_by_size_label = {}
+    for job in demand.waiting_jobs:
+        waiting_jobs_by_size_label.setdefault(job.size_label, []).append(job)
+    runners_by_job = []
     for size_label, waiting_jobs in sorted(waiting_jobs_by_size_label.items()):
-        if waiting_jobs == 0:
+        uncovered_jobs = jobs_left_for_new_runners(
+            waiting_jobs, runners_covering_a_job.get(size_label, 0)
+        )
+        if not uncovered_jobs:
             continue
+        jobs_left = jobs_left_for_new_runners(
+            uncovered_jobs, unpinned_in_flight[size_label]
+        )
         nodes_in_flight = {
             node
             for node, pinned_size_label in pinned_in_flight
             if pinned_size_label == size_label
         }
         for node in nodes_due_a_pinned_runner(
-            records, size_label, nodes_in_flight, planned_at
+            records, size_label, nodes_in_flight, cycle_started_at
         ):
             retry = records.by_node_and_size[(node, size_label)].failed_retries + 1
-            submissions.append(Submission(size_label, frozenset(), node, retry))
-        excluded = nodes_a_new_runner_excludes(records, size_label, planned_at)
-        shortfall = waiting_jobs - unpinned_in_flight[size_label]
-        size_record = records.by_size.get(size_label, SizeRecord())
+            probe = Submission(size_label, frozenset(), node, retry)
+            runners_by_job.append(((jobs_left or uncovered_jobs)[0], probe))
+        excluded = nodes_a_new_runner_excludes(records, size_label, cycle_started_at)
         if size_usable_somewhere(records, size_label):
-            submissions += [Submission(size_label, excluded)] * max(0, shortfall)
+            runners_by_job += [
+                (job, Submission(size_label, excluded)) for job in jobs_left
+            ]
         elif (
-            shortfall > 0
+            jobs_left
             and unpinned_in_flight[size_label] == 0
-            and planned_at >= next_unpinned_runner_at(records, size_label)
-            # A refusal, or a failure with no node, recorded this cycle ends its submissions for the cycle
-            and (size_record.outstanding_since or 0.0) < cycle_started_at
+            and cycle_started_at >= next_unpinned_runner_at(records, size_label)
         ):
-            submissions.append(Submission(size_label, excluded))
-    return submission_order(submissions)
+            runners_by_job.append((jobs_left[0], Submission(size_label, excluded)))
+    return order_oldest_job_first(runners_by_job)
 
 
-def submission_order(submissions: list[Submission]) -> list[Submission]:
-    """Pure: size labels taken in turn, each label's pinned runners first, so a large wave cannot hold up
-    another label's single job."""
-    by_size_label = {}
-    for submission in sorted(submissions, key=lambda each: each.pinned_node is None):
-        by_size_label.setdefault(submission.size_label, []).append(submission)
-    ordered = []
-    for round_index in range(max(map(len, by_size_label.values()), default=0)):
-        for size_label in sorted(by_size_label):
-            if round_index < len(by_size_label[size_label]):
-                ordered.append(by_size_label[size_label][round_index])
-    return ordered
+def jobs_left_for_new_runners(
+    waiting_jobs: list[WaitingJob], runners_already_counted: int
+) -> list[WaitingJob]:
+    """Pure: waiting_jobs by_job_age without the oldest runners_already_counted of them: a runner that
+    covers a job or can still take one is counted against the oldest job of its size."""
+    return sorted(waiting_jobs, key=by_job_age)[runners_already_counted:]
+
+
+def order_oldest_job_first(
+    runners_by_job: list[tuple[WaitingJob, Submission]],
+) -> list[Submission]:
+    """Pure: the runners, across size labels, in by_job_age order of the job each is placed by; a pinned
+    runner goes just ahead of the runner counted for the same job, so it races its own size's runners
+    from the front, and pinned runners placed by one job go in node order."""
+    return [
+        submission
+        for _, submission in sorted(
+            runners_by_job,
+            key=lambda pair: (
+                by_job_age(pair[0]),
+                pair[1].pinned_node is None,
+                pair[1].pinned_node or "",
+            ),
+        )
+    ]
+
+
+def by_job_age(job: WaitingJob) -> tuple[float, int]:
+    """Pure: oldest first; jobs created in the same second by job id, so the order never depends on the
+    order in which the runs were read."""
+    return job.created_at, job.job_id
 
 
 def launch_record_log_lines(

@@ -5,10 +5,16 @@ Runs GitHub Actions jobs on our Slurm cluster, each on an ephemeral runner in it
 ## What it does
 
 Every cycle (a few seconds apart), for each repository in `config.REPOS_TO_MONITOR`, the daemon (`main.py`)
-reads our Slurm jobs (`squeue`) and our runner registrations (GitHub's runners list), then the GitHub jobs
-waiting for a runner. Per size label (`slurm-runner-medium` and so on) it compares the waiting jobs with our
+reads our Slurm jobs (`squeue`) and our runner registrations (GitHub's runners list), then the jobs of every
+run it watches. Per size label (`slurm-runner-medium` and so on) it compares the waiting jobs with our
 runners that can still take one and submits a Slurm job for each runner missing. It never matches a runner to
 a job: GitHub gives each waiting job to whichever of our runners asks first.
+
+Nothing is submitted until every watched run has been read. Then the cycle's runners go out one a second,
+oldest waiting job first, across runs and size labels: a label's runners that cover a job or can still take
+one count for its oldest waiting jobs, each new runner counts for one of the rest, and they go in the order
+those jobs were created (job id breaks a tie). The extra runner that retries a node (rule 2 below) goes just
+ahead of its size's first new runner, so that it races its own size's runners from the front.
 
 Each Slurm job runs `allocation_scripts/apptainer.sh`: rootless Docker for the job's containers, then one
 just-in-time (JIT) runner in an apptainer container. A runner that has taken no job by its idle deadline
@@ -89,12 +95,13 @@ outage alone does not log it; the `cycles stopped` lines speak for that. The tim
 *spacing* is the wait that keeps writes 1 s apart, *pause* the sleep between cycles (including any wait GitHub
 asked for), *other* the rest (planning, logging). *Charged* reads are those GitHub counts against the rate limit
 (every read but a 304); writes count separately. *Runners submitted* are those sbatch confirmed; one whose sbatch
-timed out is counted as in flight by the cycle but not here. *Queued* jobs are those the repositories whose cycle
-completed read as queued: they include jobs whose runner is still starting or has just taken them. A cycle in
-which no repository's cycle completed is counted as failed (`3 cycles (1 failed)`), and when the last one failed
-the line says `jobs queued at the end unknown: the last cycle did not complete`. *This hour's lowest reading* is
-the lowest `x-ratelimit-remaining` seen since the rate limit last reset, not in the last minute. The same split
-for each cycle is logged at DEBUG (`Cycle took 26.0 s: ...`), which the daemon's handlers do not print.
+timed out is not counted here, and the next cycle counts it as in flight if `squeue` shows it. *Queued* jobs are
+those the repositories whose cycle completed read as queued: they include jobs whose runner is still starting or
+has just taken them. A cycle in which no repository's cycle completed is counted as failed
+(`3 cycles (1 failed)`), and when the last one failed the line says `jobs queued at the end unknown: the last
+cycle did not complete`. *This hour's lowest reading* is the lowest `x-ratelimit-remaining` seen since the rate
+limit last reset, not in the last minute. The same split for each cycle is logged at DEBUG (`Cycle took 26.0 s:
+...`), which the daemon's handlers do not print.
 
 ## Configuration
 

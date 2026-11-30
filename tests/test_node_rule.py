@@ -22,12 +22,12 @@ from node_rule import (
     nodes_a_new_runner_excludes,
     nodes_out,
     ordinal,
+    order_oldest_job_first,
     plan_submissions,
     record_refused_submission,
     record_unusable_runner_answer,
     retry_wait_s,
     size_usable_somewhere,
-    submission_order,
 )
 from plan import (
     Allocation,
@@ -87,9 +87,7 @@ class PlanSubmissionsTest(unittest.TestCase):
         )
         records = usable_on("thor-slurm1", MEDIUM, SMALL)
         jobs = demand(waiting(10) + waiting(1, SMALL), [named_on_a_job.runner_name])
-        submissions = plan_submissions(
-            allocations, by_name, jobs, records, {}, [], NOW, NOW
-        )
+        submissions = plan_submissions(allocations, by_name, jobs, records, {}, NOW)
         self.assertEqual(unpinned_counts(submissions), {MEDIUM: 10 - 3})
         self.assertEqual(
             set(submissions), {Submission(MEDIUM, frozenset())}, "no node is out"
@@ -101,7 +99,7 @@ class PlanSubmissionsTest(unittest.TestCase):
         jobs = demand(waiting(3))
         self.assertEqual(
             unpinned_counts(
-                plan_submissions([just_submitted], {}, jobs, records, {}, [], NOW, NOW)
+                plan_submissions([just_submitted], {}, jobs, records, {}, NOW)
             ),
             {MEDIUM: 2},
         )
@@ -114,100 +112,36 @@ class PlanSubmissionsTest(unittest.TestCase):
         self.assertEqual(
             unpinned_counts(
                 plan_submissions(
-                    [passed_over], by_name, waited_over_b, records, {}, [], NOW, NOW
+                    [passed_over], by_name, waited_over_b, records, {}, NOW
                 )
             ),
             {MEDIUM: 1},
         )
         just_waiting = demand(waiting(1, waited_s=B))
         self.assertEqual(
-            plan_submissions(
-                [passed_over], by_name, just_waiting, records, {}, [], NOW, NOW
-            ),
+            plan_submissions([passed_over], by_name, just_waiting, records, {}, NOW),
             [],
-        )
-
-    def test_runners_submitted_earlier_this_cycle_count_as_able_to_take_a_job(self):
-        jobs = demand(waiting(10))
-        records = usable_on("thor-slurm1", MEDIUM)
-        earlier = [Submission(MEDIUM, frozenset())] * 4
-        self.assertEqual(
-            unpinned_counts(
-                plan_submissions([], {}, jobs, records, {}, earlier, NOW, NOW)
-            ),
-            {MEDIUM: 6},
         )
 
     def test_no_waiting_jobs_no_runners(self):
         records = usable_on("thor-slurm1", MEDIUM)
-        self.assertEqual(
-            plan_submissions([], {}, demand(), records, {}, [], NOW, NOW), []
-        )
+        self.assertEqual(plan_submissions([], {}, demand(), records, {}, NOW), [])
 
 
 class SeenAtTest(unittest.TestCase):
-    """What squeue and the runners list showed is judged at the time they were read, not at the later time a
-    run is planned: a runner offline at the read and younger than B is booting, however long the cycle."""
-
-    def test_a_runner_booting_when_the_list_was_read_is_still_booting_later_in_the_cycle(
-        self,
-    ):
-        booting = on("thor-slurm1", allocation(1, age_s=B - 20))
-        offline = registration(booting, False)
-        records = usable_on("thor-slurm1", MEDIUM)
-        later = NOW + 40  # it would be B + 20 old now
-        filed_later = file_launch_evidence(
-            records,
-            [booting],
-            registrations(offline),
-            demand(waiting(1)),
-            {},
-            cycle_started_at=NOW,
-            seen_at=later,
-        )
-        self.assertEqual(filed_later, records)
-        self.assertEqual(
-            plan_submissions(
-                [booting],
-                registrations(offline),
-                demand(waiting(1)),
-                records,
-                {},
-                [],
-                planned_at=later,
-                cycle_started_at=NOW,
-            ),
-            [],
-        )
-        # Judged at the later time it would be a failed launch, and the size usable nowhere
-        judged_later = file_launch_evidence(
-            records,
-            [booting],
-            registrations(offline),
-            demand(waiting(1)),
-            {},
-            later,
-            later,
-        )
-        self.assertEqual(nodes_out(judged_later, MEDIUM), {"thor-slurm1"})
+    """Evidence is judged at the time squeue and the runners list were read: a job created after that is no
+    sign that GitHub passed over an idle runner."""
 
     def test_a_job_created_after_the_list_was_read_shows_no_runner_was_passed_over(
         self,
     ):
         idle = on("thor-slurm1", allocation(1, age_s=2 * B + 10))
         records = usable_on("thor-slurm1", MEDIUM)
-        # Waited past B by the time its run is read, but it did not exist when the runner was seen idle
         newer = demand([WaitingJob(1, MEDIUM, NOW + 5)])
-        filed_later = file_launch_evidence(
-            records,
-            [idle],
-            registrations(registration(idle)),
-            newer,
-            {},
-            cycle_started_at=NOW,
-            seen_at=NOW + B + 10,
+        filed_now = file_launch_evidence(
+            records, [idle], registrations(registration(idle)), newer, {}, NOW
         )
-        self.assertEqual(filed_later, records)
+        self.assertEqual(filed_now, records)
 
 
 class RuleOneNewestRunnerDecidesTest(unittest.TestCase):
@@ -275,17 +209,18 @@ class RuleOneNewestRunnerDecidesTest(unittest.TestCase):
         records = out_on(records, "trpro-slurm1", MEDIUM, seen_at=NOW - 10)
         # Its wait has passed: still excluded, its retry is a pinned runner
         records = out_on(records, "trpro-slurm2", MEDIUM, seen_at=NOW - 600)
-        jobs = demand(waiting(2) + waiting(1, SMALL))
-        submissions = plan_submissions([], {}, jobs, records, {}, [], NOW, NOW)
+        jobs = demand(waiting(2) + [WaitingJob(2, SMALL, NOW - 10)])
+        submissions = plan_submissions([], {}, jobs, records, {}, NOW)
         trpro = frozenset({"trpro-slurm1", "trpro-slurm2"})
         self.assertEqual(
             submissions,
             [
-                # trpro-slurm2's first retry takes medium's first turn
+                # trpro-slurm2's first retry, just ahead of medium's first runner
                 Submission(MEDIUM, frozenset(), "trpro-slurm2", retry=1),
+                # The jobs share a creation time; job ids 0, 1 and 2 break the tie
+                Submission(MEDIUM, trpro),
+                Submission(MEDIUM, trpro),
                 Submission(SMALL, frozenset()),
-                Submission(MEDIUM, trpro),
-                Submission(MEDIUM, trpro),
             ],
         )
 
@@ -313,7 +248,7 @@ class RuleTwoPinnedRetryTest(unittest.TestCase):
     def test_a_runner_submitted_before_the_failure_was_seen_is_in_flight_not_a_retry(
         self,
     ):
-        # The cycle started at NOW; a runner went out at NOW + 5, and the failure was filed at NOW + 20
+        # A runner went out at NOW + 5 in a wave; the failure was filed at NOW + 20, as the next cycle began
         first = on("trpro-slurm1", ended(1, "FAILED", submitted_at=NOW - 100))
         records = filed(NO_LAUNCH_RECORDS, (first, None), now=NOW + 20)
         same_cycle = on(
@@ -345,11 +280,9 @@ class RuleTwoPinnedRetryTest(unittest.TestCase):
         records = usable_on("thor-slurm1", MEDIUM)
         records = out_on(records, "trpro-slurm1", MEDIUM, seen_at=NOW - 60)
         records = out_on(records, "trpro-slurm2", MEDIUM, seen_at=NOW - 59)
-        submissions = plan_submissions(
-            [], {}, demand(waiting(2)), records, {}, [], NOW, NOW
-        )
+        submissions = plan_submissions([], {}, demand(waiting(2)), records, {}, NOW)
         excluded = frozenset({"trpro-slurm1", "trpro-slurm2"})
-        # Pinned first, and extra: the two waiting jobs still get two unpinned runners
+        # Extra, and just ahead of them: the two waiting jobs still get two unpinned runners
         self.assertEqual(
             submissions,
             [
@@ -358,9 +291,7 @@ class RuleTwoPinnedRetryTest(unittest.TestCase):
                 Submission(MEDIUM, excluded),
             ],
         )
-        self.assertEqual(
-            plan_submissions([], {}, demand(), records, {}, [], NOW, NOW), []
-        )
+        self.assertEqual(plan_submissions([], {}, demand(), records, {}, NOW), [])
 
     def test_no_second_pinned_runner_while_one_can_still_take_a_job(self):
         records = usable_on("thor-slurm1", MEDIUM)
@@ -371,13 +302,7 @@ class RuleTwoPinnedRetryTest(unittest.TestCase):
         pending_pin = pinned_to("trpro-slurm1", allocation(1, "PENDING"))
         by_name = registrations(registration(pending_pin, False))
         self.assertEqual(
-            plan_submissions([pending_pin], by_name, jobs, records, {}, [], NOW, NOW),
-            [Submission(MEDIUM, excluded)],
-        )
-        # Sent earlier this cycle
-        sent = [Submission(MEDIUM, frozenset(), "trpro-slurm1")]
-        self.assertEqual(
-            plan_submissions([], {}, jobs, records, {}, sent, NOW, NOW),
+            plan_submissions([pending_pin], by_name, jobs, records, {}, NOW),
             [Submission(MEDIUM, excluded)],
         )
         # A pinned runner of another size is no retry of this one
@@ -387,14 +312,14 @@ class RuleTwoPinnedRetryTest(unittest.TestCase):
         by_name = registrations(registration(small_pin, False))
         self.assertIn(
             Submission(MEDIUM, frozenset(), "trpro-slurm1", retry=1),
-            plan_submissions([small_pin], by_name, jobs, records, {}, [], NOW, NOW),
+            plan_submissions([small_pin], by_name, jobs, records, {}, NOW),
         )
         # One that failed is a failed retry, not in flight
         hung = pinned_to("trpro-slurm1", allocation(2, age_s=B + 1))
         by_name = registrations(registration(hung, False))
         self.assertIn(
             Submission(MEDIUM, frozenset(), "trpro-slurm1", retry=1),
-            plan_submissions([hung], by_name, jobs, records, {}, [], NOW, NOW),
+            plan_submissions([hung], by_name, jobs, records, {}, NOW),
         )
 
 
@@ -405,20 +330,14 @@ class RuleThreeUsableNowhereTest(unittest.TestCase):
     def test_after_a_restart_one_unpinned_runner_at_a_time(self):
         jobs = demand(waiting(10))
         self.assertEqual(
-            plan_submissions([], {}, jobs, NO_LAUNCH_RECORDS, {}, [], NOW, NOW),
+            plan_submissions([], {}, jobs, NO_LAUNCH_RECORDS, {}, NOW),
             [Submission(MEDIUM, frozenset())],
         )
         first = allocation(1, "PENDING")
         by_name = registrations(registration(first, False))
         self.assertEqual(
-            plan_submissions(
-                [first], by_name, jobs, NO_LAUNCH_RECORDS, {}, [], NOW, NOW
-            ),
+            plan_submissions([first], by_name, jobs, NO_LAUNCH_RECORDS, {}, NOW),
             [],
-        )
-        sent = [Submission(MEDIUM, frozenset())]
-        self.assertEqual(
-            plan_submissions([], {}, jobs, NO_LAUNCH_RECORDS, {}, sent, NOW, NOW), []
         )
 
     def test_a_pinned_runner_does_not_hold_back_the_one_runner(self):
@@ -427,9 +346,7 @@ class RuleThreeUsableNowhereTest(unittest.TestCase):
         records = out_on(NO_LAUNCH_RECORDS, "trpro-slurm1", MEDIUM, seen_at=NOW - 30)
         by_name = registrations(registration(stuck, False))
         self.assertEqual(
-            plan_submissions(
-                [stuck], by_name, demand(waiting(3)), records, {}, [], NOW, NOW
-            ),
+            plan_submissions([stuck], by_name, demand(waiting(3)), records, {}, NOW),
             [Submission(MEDIUM, frozenset({"trpro-slurm1"}))],
         )
 
@@ -439,7 +356,7 @@ class RuleThreeUsableNowhereTest(unittest.TestCase):
         self.assertFalse(size_usable_somewhere(records, MEDIUM))
         # thor-slurm1's wait has passed: allowed, and no pinned runner to it
         self.assertEqual(
-            plan_submissions([], {}, demand(waiting(5)), records, {}, [], NOW, NOW),
+            plan_submissions([], {}, demand(waiting(5)), records, {}, NOW),
             [Submission(MEDIUM, frozenset({"trpro-slurm1"}))],
         )
 
@@ -526,11 +443,9 @@ class RuleFiveNodelessFailuresTest(unittest.TestCase):
         self.assertFalse(size_usable_somewhere(records, MEDIUM))
         self.assertEqual(nodes_out(records, MEDIUM), set())
         jobs = demand(waiting(4))
+        self.assertEqual(plan_submissions([], {}, jobs, records, {}, NOW + 59), [])
         self.assertEqual(
-            plan_submissions([], {}, jobs, records, {}, [], NOW + 59, NOW + 59), []
-        )
-        self.assertEqual(
-            plan_submissions([], {}, jobs, records, {}, [], NOW + 60, NOW + 60),
+            plan_submissions([], {}, jobs, records, {}, NOW + 60),
             [Submission(MEDIUM, frozenset())],
         )
 
@@ -599,9 +514,7 @@ class RuleFiveNodelessFailuresTest(unittest.TestCase):
             self.assertEqual(next_unpinned_runner_at(records, MEDIUM), 0)
             self.assertEqual(
                 unpinned_counts(
-                    plan_submissions(
-                        [], {}, demand(waiting(3)), records, {}, [], now, now
-                    )
+                    plan_submissions([], {}, demand(waiting(3)), records, {}, now)
                 ),
                 {MEDIUM: 3},
             )
@@ -767,12 +680,10 @@ class RefusedSubmissionTest(unittest.TestCase):
         self.assertEqual(records.by_size[MEDIUM].nodeless_retries, 0)
         self.assertEqual(next_unpinned_runner_at(records, MEDIUM), NOW + 30)
         jobs = demand(waiting(1))
-        self.assertEqual(
-            plan_submissions([], {}, jobs, records, {}, [], NOW + 29, NOW + 29), []
-        )
+        self.assertEqual(plan_submissions([], {}, jobs, records, {}, NOW + 29), [])
         # Then it excludes only the node not yet due: a different submission
         self.assertEqual(
-            plan_submissions([], {}, jobs, records, {}, [], NOW + 30, NOW + 30),
+            plan_submissions([], {}, jobs, records, {}, NOW + 30),
             [Submission(MEDIUM, frozenset({"thor-slurm1"}))],
         )
 
@@ -786,9 +697,7 @@ class RefusedSubmissionTest(unittest.TestCase):
         records = filed(records, (u1, registration(u1, is_busy=True)), now=NOW + 30)
         self.assertFalse(size_usable_somewhere(records, MEDIUM))
         self.assertEqual(
-            plan_submissions(
-                [], {}, demand(waiting(4)), records, {}, [], NOW + 30, NOW + 30
-            ),
+            plan_submissions([], {}, demand(waiting(4)), records, {}, NOW + 30),
             [Submission(MEDIUM, frozenset())],
         )
 
@@ -816,35 +725,6 @@ class RefusedSubmissionTest(unittest.TestCase):
         )
         records = filed(records, (pinned, registration(pinned, is_busy=True)))
         self.assertEqual(next_unpinned_runner_at(records, MEDIUM), 0)
-
-    def test_the_cycle_of_a_refusal_sends_nothing_more_of_the_size(self):
-        records = self.refuse(
-            usable_on("thor-slurm1", MEDIUM), Submission(MEDIUM, frozenset())
-        )
-        records = replace(
-            records,
-            by_size={
-                MEDIUM: replace(records.by_size[MEDIUM], nodeless_failure_seen_at=None)
-            },
-        )
-        self.assertEqual(next_unpinned_runner_at(records, MEDIUM), 0)
-        jobs = demand(waiting(1))
-        # A later run of the same cycle, planned 40 s after the refusal
-        self.assertEqual(
-            plan_submissions(
-                [], {}, jobs, records, {}, [], NOW + 40, cycle_started_at=NOW - 1
-            ),
-            [],
-        )
-        # The next cycle
-        self.assertEqual(
-            len(
-                plan_submissions(
-                    [], {}, jobs, records, {}, [], NOW + 40, cycle_started_at=NOW + 2
-                )
-            ),
-            1,
-        )
 
     def test_a_refused_pinned_runner_forgets_its_node_and_is_not_rule_5(self):
         records = usable_on("thor-slurm1", MEDIUM)
@@ -902,19 +782,182 @@ class ForgetNodesSlurmDoesNotKnowTest(unittest.TestCase):
         records = filed(records, (failed, None), now=NOW + 60)
         self.assertFalse(size_usable_somewhere(records, MEDIUM))
         self.assertEqual(
-            plan_submissions(
-                [], {}, demand(waiting(5)), records, {}, [], NOW + 60, NOW + 60
-            ),
+            plan_submissions([], {}, demand(waiting(5)), records, {}, NOW + 60),
             [Submission(MEDIUM, frozenset({"thor-slurm1"}))],
         )
 
 
-class SubmissionOrderTest(unittest.TestCase):
-    def test_labels_take_turns_each_with_its_pinned_runners_first(self):
-        a, b = Submission("a", frozenset()), Submission("b", frozenset())
-        a_pinned = Submission("a", frozenset(), "trpro-slurm1")
-        self.assertEqual(submission_order([a, a, b, a_pinned]), [a_pinned, b, a, a])
-        self.assertEqual(submission_order([]), [])
+class OrderOldestJobFirstTest(unittest.TestCase):
+    """The wave: each runner counted for a waiting job in the order the jobs were created, across runs and
+    size labels; a pinned retry just ahead of its own size's first runner."""
+
+    def test_by_creation_across_labels(self):
+        def runner_for(marker):
+            return Submission(MEDIUM, frozenset({marker}))
+
+        old, middle, young = (
+            WaitingJob(5, MEDIUM, NOW - 100),
+            WaitingJob(3, SMALL, NOW - 90),
+            WaitingJob(7, MEDIUM, NOW - 10),
+        )
+        self.assertEqual(
+            order_oldest_job_first(
+                [
+                    (young, runner_for("young")),
+                    (old, runner_for("old")),
+                    (middle, runner_for("middle")),
+                ]
+            ),
+            [runner_for("old"), runner_for("middle"), runner_for("young")],
+        )
+        self.assertEqual(order_oldest_job_first([]), [])
+
+    def test_jobs_created_in_the_same_second_go_by_job_id(self):
+        jobs = [
+            WaitingJob(12, MEDIUM, NOW),
+            WaitingJob(4, SMALL, NOW),
+            WaitingJob(9, MEDIUM, NOW),
+        ]
+        runners_by_job = [
+            (job, Submission(job.size_label, frozenset({str(job.job_id)})))
+            for job in jobs
+        ]
+        self.assertEqual(
+            [
+                next(iter(each.excluded_nodes))
+                for each in order_oldest_job_first(runners_by_job)
+            ],
+            ["4", "9", "12"],
+        )
+
+    def test_a_probe_goes_just_ahead_of_its_own_sizes_first_runner(self):
+        small_old = WaitingJob(3, SMALL, NOW - 100)
+        medium, medium_young = (
+            WaitingJob(5, MEDIUM, NOW - 50),
+            WaitingJob(7, MEDIUM, NOW - 10),
+        )
+        small, unpinned = (
+            Submission(SMALL, frozenset()),
+            Submission(MEDIUM, frozenset()),
+        )
+        probe_2 = Submission(MEDIUM, frozenset(), "trpro-slurm2", retry=1)
+        probe_1 = Submission(MEDIUM, frozenset(), "trpro-slurm1", retry=1)
+        self.assertEqual(
+            order_oldest_job_first(
+                [
+                    (medium_young, unpinned),
+                    (medium, unpinned),
+                    (medium, probe_2),
+                    (small_old, small),
+                    (medium, probe_1),
+                ]
+            ),
+            # Behind the runner for an older job of another size; two probes of one size in node order
+            [small, probe_1, probe_2, unpinned, unpinned],
+        )
+
+    def test_a_probe_goes_by_its_sizes_oldest_job_left_not_its_oldest_waiting(self):
+        records = out_on(
+            usable_on("thor-slurm1", MEDIUM, SMALL), "trpro-slurm1", MEDIUM, NOW - 60
+        )
+        pending = allocation(1, "PENDING")
+        by_name = registrations(registration(pending, False))
+        jobs = demand(
+            [
+                WaitingJob(1, MEDIUM, NOW - 100),
+                WaitingJob(2, SMALL, NOW - 60),
+                WaitingJob(3, MEDIUM, NOW - 30),
+            ]
+        )
+        # The pending runner counts for the 100 s old medium job: the probe goes by the 30 s old one, behind
+        # the small job's runner
+        self.assertEqual(
+            plan_submissions([pending], by_name, jobs, records, {}, NOW),
+            [
+                Submission(SMALL, frozenset()),
+                Submission(MEDIUM, frozenset(), "trpro-slurm1", retry=1),
+                Submission(MEDIUM, frozenset({"trpro-slurm1"})),
+            ],
+        )
+
+    def test_a_probe_of_a_size_with_no_job_left_goes_by_its_oldest_uncovered_job(self):
+        records = out_on(
+            usable_on("thor-slurm1", MEDIUM, SMALL), "trpro-slurm1", MEDIUM, NOW - 60
+        )
+        pending = [allocation(1, "PENDING"), allocation(2, "PENDING")]
+        by_name = registrations(*(registration(each, False) for each in pending))
+        jobs = demand(
+            [
+                WaitingJob(1, MEDIUM, NOW - 100),
+                WaitingJob(2, SMALL, NOW - 60),
+                WaitingJob(3, MEDIUM, NOW - 30),
+            ]
+        )
+        probe = Submission(MEDIUM, frozenset(), "trpro-slurm1", retry=1)
+        small = Submission(SMALL, frozenset())
+        # Both medium jobs have a pending runner: the probe goes by the 100 s old one
+        self.assertEqual(
+            plan_submissions(pending, by_name, jobs, records, {}, NOW), [probe, small]
+        )
+        # A busy runner covers the 100 s old one: by the 30 s old one
+        self.assertEqual(
+            plan_submissions(pending, by_name, jobs, records, {MEDIUM: 1}, NOW),
+            [small, probe],
+        )
+
+    def test_runners_already_there_are_counted_against_the_oldest_jobs(self):
+        records = usable_on("thor-slurm1", MEDIUM, SMALL)
+        pending = allocation(1, "PENDING")
+        by_name = registrations(registration(pending, False))
+        jobs = demand(
+            [
+                WaitingJob(1, MEDIUM, NOW - 100),
+                WaitingJob(2, SMALL, NOW - 60),
+                WaitingJob(3, MEDIUM, NOW - 30),
+            ]
+        )
+        # The pending medium runner counts for the 100 s old job: small's job is the oldest left
+        self.assertEqual(
+            [
+                each.size_label
+                for each in plan_submissions([pending], by_name, jobs, records, {}, NOW)
+            ],
+            [SMALL, MEDIUM],
+        )
+        # So does a busy runner covering a job
+        self.assertEqual(
+            [
+                each.size_label
+                for each in plan_submissions([], {}, jobs, records, {MEDIUM: 1}, NOW)
+            ],
+            [SMALL, MEDIUM],
+        )
+
+    def test_a_size_usable_nowhere_sends_its_one_runner_for_its_oldest_job_left(self):
+        records = usable_on("thor-slurm1", MEDIUM)
+        jobs = demand(
+            [
+                WaitingJob(1, SMALL, NOW - 50),
+                WaitingJob(2, MEDIUM, NOW - 40),
+                WaitingJob(3, MEDIUM, NOW - 20),
+                WaitingJob(4, SMALL, NOW - 10),
+            ]
+        )
+        self.assertEqual(
+            [
+                each.size_label
+                for each in plan_submissions([], {}, jobs, records, {}, NOW)
+            ],
+            [SMALL, MEDIUM, MEDIUM],
+        )
+        # Its 50 s old job is covered: the one runner counts for the 10 s old one
+        self.assertEqual(
+            [
+                each.size_label
+                for each in plan_submissions([], {}, jobs, records, {SMALL: 1}, NOW)
+            ],
+            [MEDIUM, MEDIUM, SMALL],
+        )
 
 
 class LaunchRecordLogLinesTest(unittest.TestCase):

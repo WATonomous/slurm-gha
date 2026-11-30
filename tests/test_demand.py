@@ -257,17 +257,12 @@ class ReadingTest(unittest.TestCase):
             self.fake.script(path, Reply(200, body=runs_answer()))
 
     def cycle(self, watched_run_ids):
-        """main's order: watch; read each run, newest first, and take its waiting jobs; stop watching.
-        The waiting job ids and the runs still watched."""
+        """main's order: watch; read every watched run and take the waiting jobs; stop watching. The
+        waiting job ids and the runs still watched."""
         self.github.start_cycle()
         watched_run_ids = watch_new_runs(self.github, self.repo, watched_run_ids)
-        jobs_by_run, waiting = {}, []
-        for run_id in sorted(watched_run_ids, reverse=True):
-            jobs_of_run = read_latest_jobs(self.github, self.repo, {run_id})
-            jobs_by_run.update(jobs_of_run)
-            waiting += [
-                job.job_id for job in demand_from_jobs(jobs_of_run).waiting_jobs
-            ]
+        jobs_by_run = read_latest_jobs(self.github, self.repo, watched_run_ids)
+        waiting = [job.job_id for job in demand_from_jobs(jobs_by_run).waiting_jobs]
         still_watched = stop_watching_finished_runs(
             self.github, self.repo, watched_run_ids, jobs_by_run
         )
@@ -400,7 +395,7 @@ class ReadingTest(unittest.TestCase):
         )
         with self.assertLogs("demand", level="WARNING"):
             self.assertEqual(self.cycle({1, 2}), ([11], {1, 2}))
-        self.assertEqual(self.cycle({1, 2}), ([21, 11], {1, 2}))
+        self.assertEqual(self.cycle({1, 2}), ([11, 21], {1, 2}))
 
     def test_a_rerun_of_a_finished_run_is_watched_again_from_the_status_lists(self):
         old_run_jobs = jobs_answer(job(11, "completed"))

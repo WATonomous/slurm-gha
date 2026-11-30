@@ -309,8 +309,8 @@ def update_sightings(
     demand: Demand,
     seen_at: float,
 ) -> RunnerSightings:
-    """Pure: sightings plus when each busy runner was first seen busy and every name on a job read so far;
-    runners squeue no longer shows are forgotten, along with the deletes answered for them."""
+    """Pure: sightings plus when each busy runner was first seen busy and every name on a job read this
+    cycle; runners squeue no longer shows are forgotten, along with the deletes answered for them."""
     shown = {allocation.runner_name for allocation in allocations}
     first_seen_busy_at = {
         name: seen_at
@@ -337,9 +337,9 @@ def runners_covering_a_job_by_size_label(
     now: float,
 ) -> dict[str, int]:
     """Pure: per size label, our runners GitHub has offered a job that may still say queued, each covering
-    one waiting job: busy, RUNNING in Slurm, named on no job read so far or remembered, and first seen busy
-    less than BUSY_COVER_S ago. Past that, a busy runner no job names serves a job the daemon cannot see;
-    one whose Slurm job ended died holding its offer."""
+    one waiting job: busy, RUNNING in Slurm, named on no job read this cycle or remembered, and first seen
+    busy less than BUSY_COVER_S ago. Past that, a busy runner no job names serves a job the daemon cannot
+    see; one whose Slurm job ended died holding its offer."""
     named = sightings.seen_on_a_job | demand.runner_names_on_jobs
     covering = {}
     for allocation in allocations:
@@ -356,17 +356,3 @@ def runners_covering_a_job_by_size_label(
             size_label = allocation.size_label
             covering[size_label] = covering.get(size_label, 0) + 1
     return covering
-
-
-def jobs_left_waiting_by_size_label(
-    demand: Demand, runners_covering_a_job: dict[str, int]
-) -> dict[str, int]:
-    """Pure: per size label with a waiting job, how many no runner of that size covers; never
-    below zero."""
-    waiting = {}
-    for job in demand.waiting_jobs:
-        waiting[job.size_label] = waiting.get(job.size_label, 0) + 1
-    return {
-        size_label: max(0, count - runners_covering_a_job.get(size_label, 0))
-        for size_label, count in waiting.items()
-    }
