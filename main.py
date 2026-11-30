@@ -1,7 +1,8 @@
 """
 Runs GitHub Actions jobs on Slurm. Each cycle, for each repository in REPOS_TO_MONITOR, the daemon compares
 the jobs waiting for a runner with our runners that can still take one, per size label, and submits
-runners for the gap. Everything it decides from is read again every cycle; its memory is only a cache.
+runners for the gap, oldest waiting job first. Everything it decides from is read again every cycle, all
+of it before the first runner is submitted; its memory is only a cache.
 """
 
 from __future__ import annotations
@@ -270,13 +271,12 @@ def run_cycle(
     clock: Callable[[], float] = time.time,
 ) -> RepositoryMemory:
     """One repository's cycle: read supply, cancel what cannot start and delete ended runners'
-    registrations, then read demand run by run, weighing launch evidence and submitting after each. Only
-    the two supply reads raise, and they come before anything is changed. What squeue and the runners list
-    showed is judged at cycle_started_at, when they were read, except whether a runner is online, which is
-    judged when the runners list was read. Each run is planned at clock() when it is
-    read, and what is recorded is stamped with clock(): a cycle that submits 150 runners lasts about 3
-    minutes, nodes come due during it, and runners submitted earlier in it must count as submitted before
-    what is recorded later."""
+    registrations, read every watched run's jobs, weigh launch evidence, then submit one wave, oldest
+    waiting job first. Only the two supply reads raise, and they come before anything is changed.
+    Everything the wave is planned from is judged at cycle_started_at, when squeue and the runners list
+    were read, except whether a runner is online, which is judged when the runners list was read. What
+    the wave records is stamped with clock(): a wave of 150 runners lasts about 3 minutes, and runners
+    submitted earlier in it must count as submitted before what is recorded later."""
     # 1. Supply: squeue, read now, then the runners list, stamped when read
     allocations = read_our_allocations(repo.runner_name_prefix)
     registrations_by_name = read_our_registrations(
@@ -309,7 +309,7 @@ def run_cycle(
         )
         next_history_page_at = cycle_started_at + HISTORY_PAGE_INTERVAL_S
 
-    # 4. Launch evidence from supply alone, so a cycle with no run to read still weighs failures (#37)
+    # 4. Launch evidence from supply alone, for rule 4 before demand is read
     records = file_launch_evidence(
         memory.launch_records,
         allocations,
@@ -317,62 +317,42 @@ def run_cycle(
         NO_DEMAND,
         runners_covering_a_job={},
         cycle_started_at=cycle_started_at,
-        seen_at=cycle_started_at,
     )
     # 5. Rule 4, once per cycle and before demand is read, so a released pending runner can start meanwhile
     narrow_pending_runners(repo, allocations, records, cycle_started_at)
 
-    # 6. Each run, newest first: read its jobs, weigh evidence, submit. Demand read so far is a lower bound,
-    # so a new wave need not wait for older runs to be read. Runners are counted, never matched to jobs (#38)
-    jobs_by_run = {}
-    submitted_this_cycle = []
-    # sbatch failures this cycle that left no job and named no node Slurm does not know
-    sbatch_left_no_job = 0
-    for run_id in sorted(watched_run_ids, reverse=True):
-        jobs_by_run |= read_latest_jobs(github, repo.api_base_url, {run_id})
-        run_read_at = clock()
-        demand = demand_from_jobs(jobs_by_run)
-        # Busy runners whose jobs may still say queued: those jobs count neither as waiting nor as evidence
-        runners_covering_a_job = runners_covering_a_job_by_size_label(
-            allocations, registrations_by_name, sightings, demand, run_read_at
-        )
-        records = file_launch_evidence(
-            records,
-            allocations,
-            registrations_by_name,
-            demand,
-            runners_covering_a_job,
-            cycle_started_at=cycle_started_at,
-            seen_at=run_read_at,
-        )
-        slurm_not_answering = (
-            sbatch_left_no_job >= NO_JOB_SBATCH_FAILURES_TO_STOP_A_CYCLE
-        )
-        if slurm_not_answering:
-            # Nothing more is submitted, but the rest of the runs are still read: their jobs still give
-            # evidence, and stop_watching_finished_runs needs them
-            continue
-        submissions = plan_submissions(
-            allocations,
-            registrations_by_name,
-            demand,
-            records,
-            runners_covering_a_job,
-            submitted_this_cycle,
-            planned_at=run_read_at,
-            cycle_started_at=cycle_started_at,
-        )
-        submitted, records, sbatch_left_no_job = submit_runners(
-            github, repo, submissions, records, clock, sbatch_left_no_job
-        )
-        submitted_this_cycle += submitted
+    # 6. Demand: every watched run's jobs, all read before any runner is created
+    jobs_by_run = read_latest_jobs(github, repo.api_base_url, watched_run_ids)
+    demand = demand_from_jobs(jobs_by_run)
+    # Busy runners whose jobs may still say queued: those jobs count neither as waiting nor as evidence
+    runners_covering_a_job = runners_covering_a_job_by_size_label(
+        allocations, registrations_by_name, sightings, demand, cycle_started_at
+    )
+    records = file_launch_evidence(
+        records,
+        allocations,
+        registrations_by_name,
+        demand,
+        runners_covering_a_job,
+        cycle_started_at,
+    )
 
-    # 7. Log what the node rule now believes, where it changed
+    # 7. One wave, oldest waiting job first. Runners are counted, never matched to jobs (#38)
+    submissions = plan_submissions(
+        allocations,
+        registrations_by_name,
+        demand,
+        records,
+        runners_covering_a_job,
+        cycle_started_at,
+    )
+    records = submit_runners(github, repo, submissions, records, clock)
+
+    # 8. Log what the node rule now believes, where it changed
     for level, line in launch_record_log_lines(memory.launch_records, records, clock()):
         logger.log(level, f"{repo.name}: {line}")
 
-    # 8. Remember what this cycle saw
-    demand = demand_from_jobs(jobs_by_run)
+    # 9. Remember what this cycle saw
     sightings = update_sightings(
         sightings, allocations, registrations_by_name, demand, cycle_started_at
     )
@@ -448,23 +428,21 @@ def submit_runners(
     submissions_in_order: list[Submission],
     records: LaunchRecords,
     clock: Callable[[], float],
-    sbatch_left_no_job: int,
-) -> tuple[list[Submission], LaunchRecords, int]:
-    """submit_runner for each entry; those submitted, the records, and how many sbatch calls this cycle,
-    sbatch_left_no_job of them before this call, left no job and named no node Slurm does not know. What
-    the cycle records is stamped clock() when it happens.
+) -> LaunchRecords:
+    """submit_runner for each entry, in order; the records. What the wave records is stamped clock() when
+    it happens.
     - Refused (the FAILED record): record_refused_submission; the size submits nothing more this cycle.
     - GitHub's answer gave no runner we can use: record_unusable_runner_answer (rule 5); the size submits
       nothing more this cycle.
     - sbatch left no job and named nodes Slurm does not know: those nodes are forgotten for every size, and
       the entries naming them are skipped. Otherwise (nothing named, all named nodes known, or Slurm could
-      not be asked) nothing is recorded: the first such failure in a cycle skips its own entry, since the
+      not be asked) nothing is recorded: the first such failure in a wave skips its own entry, since the
       squeue that classified it answered; at NO_JOB_SBATCH_FAILURES_TO_STOP_A_CYCLE Slurm is taken as not
       answering and nothing more is submitted this cycle.
-    - Timed out: its job may exist, so it counts as submitted.
+    - Timed out: its job may exist; the next cycle's squeue shows whether it does.
     Any other failure is logged and the next entry tried; the next cycle counts the gap again. While GitHub
     asks the client to stop, the rest fail at once without a request."""
-    submitted = []
+    sbatch_left_no_job = 0
     refused_size_labels = set()
     unknown_nodes = frozenset()
     for submission in submissions_in_order:
@@ -509,7 +487,7 @@ def submit_runners(
                     f" {left.runner_name} ({left}); not counted, and Slurm is"
                     f" taken as not answering: no more submissions this cycle"
                 )
-                return submitted, records, sbatch_left_no_job
+                return records
             records = forget_nodes_slurm_does_not_know(records, unknown, clock())
             unknown_nodes |= unknown
             logger.warning(
@@ -518,19 +496,16 @@ def submit_runners(
             )
             continue
         except SlurmTimedOut as error:
-            # Its job may exist: in flight
             logger.warning(
                 f"{repo.name}: a runner for {size_label} may have been submitted: {error}"
             )
-            submitted.append(submission)
             continue
         except (GitHubUnavailable, SlurmUnavailable) as error:
             logger.warning(
                 f"{repo.name}: could not submit a runner for {size_label}: {error}"
             )
             continue
-        submitted.append(submission)
-    return submitted, records, sbatch_left_no_job
+    return records
 
 
 def named_nodes(submission: Submission) -> frozenset[str]:

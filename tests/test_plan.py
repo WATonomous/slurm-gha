@@ -31,7 +31,6 @@ from plan import (
     RunnerSightings,
     WaitingJob,
     allocations_to_cancel,
-    jobs_left_waiting_by_size_label,
     launch_evidence,
     phase_of_allocation,
     registrations_to_delete,
@@ -132,9 +131,7 @@ def filed(records, *evidence, demand_read=NO_DEMAND, now=NOW):
     """file_launch_evidence for (allocation, registration) pairs."""
     allocations = [of for of, _ in evidence]
     by_name = registrations(*(reg for _, reg in evidence if reg is not None))
-    return file_launch_evidence(
-        records, allocations, by_name, demand_read, {}, now, now
-    )
+    return file_launch_evidence(records, allocations, by_name, demand_read, {}, now)
 
 
 def unpinned_counts(submissions):
@@ -453,9 +450,7 @@ class BusyRunnerCoversItsJobTest(unittest.TestCase):
             allocations, by_name, sightings, jobs, now
         )
         return unpinned_counts(
-            plan_submissions(
-                allocations, by_name, jobs, self.records, covering, [], now, now
-            )
+            plan_submissions(allocations, by_name, jobs, self.records, covering, now)
         )
 
     def test_inside_the_gap_nothing_extra_is_submitted(self):
@@ -520,9 +515,6 @@ class BusyRunnerCoversItsJobTest(unittest.TestCase):
         sightings = update_sightings(NO_SIGHTINGS, three, by_name, NO_DEMAND, NOW)
         jobs = demand(waiting(1) + waiting(2, SMALL))
         self.assertEqual(self.plan(three, by_name, jobs, sightings), {SMALL: 2})
-        self.assertEqual(
-            jobs_left_waiting_by_size_label(jobs, {MEDIUM: 3}), {MEDIUM: 0, SMALL: 2}
-        )
 
     def test_an_idle_runner_beside_a_covered_job_is_not_a_failed_launch(self):
         # R took the job K is waiting for; I1 and I2, submitted after R, are online and idle
@@ -541,14 +533,14 @@ class BusyRunnerCoversItsJobTest(unittest.TestCase):
         )
         self.assertEqual(covering, {MEDIUM: 1})
         records = file_launch_evidence(
-            NO_LAUNCH_RECORDS, allocations, by_name, k, covering, NOW, NOW
+            NO_LAUNCH_RECORDS, allocations, by_name, k, covering, NOW
         )
         self.assertEqual(nodes_out(records, MEDIUM), set())
         self.assertTrue(size_usable_somewhere(records, MEDIUM))
         # A second job past B is not covered: then GitHub is passing over the idle runners
         k_and_another = demand(waiting(2, waited_s=B + 5))
         records = file_launch_evidence(
-            NO_LAUNCH_RECORDS, allocations, by_name, k_and_another, covering, NOW, NOW
+            NO_LAUNCH_RECORDS, allocations, by_name, k_and_another, covering, NOW
         )
         self.assertEqual(nodes_out(records, MEDIUM), {"thor-slurm1"})
 
@@ -627,22 +619,18 @@ class RegistrationsToDeleteTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     file_launch_evidence(
-                        NO_LAUNCH_RECORDS, [of], listed, NO_DEMAND, {}, NOW, NOW
+                        NO_LAUNCH_RECORDS, [of], listed, NO_DEMAND, {}, NOW
                     ),
                     file_launch_evidence(
-                        NO_LAUNCH_RECORDS, [of], deleted, NO_DEMAND, {}, NOW, NOW
+                        NO_LAUNCH_RECORDS, [of], deleted, NO_DEMAND, {}, NOW
                     ),
                 )
                 self.assertIs(phase_of_allocation(of, reg, NOW), Phase.ENDED)
                 self.assertIs(phase_of_allocation(of, None, NOW), Phase.ENDED)
                 jobs = demand(waiting(1))
                 self.assertEqual(
-                    plan_submissions(
-                        [of], listed, jobs, NO_LAUNCH_RECORDS, {}, [], NOW, NOW
-                    ),
-                    plan_submissions(
-                        [of], deleted, jobs, NO_LAUNCH_RECORDS, {}, [], NOW, NOW
-                    ),
+                    plan_submissions([of], listed, jobs, NO_LAUNCH_RECORDS, {}, NOW),
+                    plan_submissions([of], deleted, jobs, NO_LAUNCH_RECORDS, {}, NOW),
                 )
 
 

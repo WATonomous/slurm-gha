@@ -2,6 +2,8 @@
 
 import logging
 import unittest
+from collections import Counter
+from dataclasses import replace
 from unittest import mock
 
 import github_client
@@ -119,6 +121,19 @@ class CycleAgainstFakes(unittest.TestCase):
             next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--comment="))
             for argv in self.slurm.commands("sbatch")
         ]
+
+    def placements(self, sent):
+        """Where each sbatch of a cycle asked to go: "pinned:<node>", "excluding:<nodes>" or "anywhere"."""
+        where = []
+        for argv in sent:
+            options = dict(arg.split("=", 1) for arg in argv if "=" in arg)
+            if "--nodelist" in options:
+                where.append(f"pinned:{options['--nodelist']}")
+            elif "--exclude" in options:
+                where.append(f"excluding:{options['--exclude']}")
+            else:
+                where.append("anywhere")
+        return where
 
     def add_runner(self, state, status="online", busy=False, started_ago_s=30):
         """One of our allocations in Slurm and, with status, its registration."""
@@ -297,11 +312,17 @@ class RunCycleTest(CycleAgainstFakes):
         self.assertEqual(self.slurm.commands("sbatch"), [])
         self.assertEqual(self.fake.requests_to(GENERATE_JIT_CONFIG), [])
 
-    def test_submissions_alternate_between_labels_and_a_failed_one_is_skipped(self):
+    def test_submissions_go_oldest_job_first_and_a_failed_one_is_skipped(self):
         memory = memory_with(usable_on("delta-slurm1", MEDIUM, SMALL))
         self.jobs(
-            *(job(i, "queued", [MEDIUM]) for i in range(3)),
-            *(job(10 + i, "queued", [SMALL]) for i in range(2)),
+            *(
+                job(i, "queued", [MEDIUM], created_at=NOW - 50 + 20 * i)
+                for i in range(3)
+            ),
+            *(
+                job(10 + i, "queued", [SMALL], created_at=NOW - 40 + 20 * i)
+                for i in range(2)
+            ),
         )
         self.jit_config_statuses = [201, 500]
         with self.assertLogs(level=logging.WARNING) as logs:
@@ -444,19 +465,6 @@ class NodeRuleScenarioTest(CycleAgainstFakes):
     def served(self):
         return all(j["status"] != "queued" for j in self.github_jobs)
 
-    def placements(self, sent):
-        """Where each sbatch of a cycle asked to go: "pinned:<node>", "excluding:<nodes>" or "anywhere"."""
-        where = []
-        for argv in sent:
-            options = dict(arg.split("=", 1) for arg in argv if "=" in arg)
-            if "--nodelist" in options:
-                where.append(f"pinned:{options['--nodelist']}")
-            elif "--exclude" in options:
-                where.append(f"excluding:{options['--exclude']}")
-            else:
-                where.append("anywhere")
-        return where
-
     def runners_started_on(self, node):
         return sum(
             1
@@ -574,8 +582,8 @@ class NodeRuleScenarioTest(CycleAgainstFakes):
         with self.assertLogs(level=logging.INFO) as logs:
             memory, sent = self.cycles(memory_with(records), 3)
         where = [self.placements(each) for each in sent]
-        # Its retry fails; sinfo does not list it, so it is forgotten, and the runners planned naming it
-        # are not sent
+        # Its retry, ahead of the size's runners, fails; sinfo does not list it, so it is forgotten, and the
+        # runners planned naming it are not sent
         self.assertEqual(where[0], ["pinned:wato3-slurm1"])
         self.assertIn(
             "Slurm does not know wato3-slurm1, forgotten for every size",
@@ -599,6 +607,8 @@ class NodeRuleScenarioTest(CycleAgainstFakes):
         self.queue(1)
         with self.assertLogs(level=logging.WARNING) as logs:
             memory, sent = self.cycles(memory_with(records), 1)
+        # The retry goes just ahead of the waiting job's runner, and its refusal ends the size's
+        # submissions for the cycle
         self.assertEqual(self.placements(sent[0]), ["pinned:trpro-slurm1"])
         (line,) = [each for each in logs.output if "Slurm refused gha-" in each]
         self.assertTrue(line.startswith("WARNING:"))
@@ -755,8 +765,9 @@ class DeleteEndedRunnersTest(CycleAgainstFakes):
         self.assertEqual(self.deletes(), [path, path])
 
 
-class SubmitAsRunsAreReadTest(CycleAgainstFakes):
-    """Runners go out after each run's jobs are read, newest run first, without counting a job twice."""
+class ReadEveryRunThenSubmitTest(CycleAgainstFakes):
+    """Every watched run's jobs are read before the first runner is created; then one wave, oldest waiting
+    job first, across runs and size labels."""
 
     def setUp(self):
         super().setUp()
@@ -769,16 +780,99 @@ class SubmitAsRunsAreReadTest(CycleAgainstFakes):
     def jobs_of(self, run_id, *jobs):
         self.fake.script(jobs_path(run_id), Reply(200, body=jobs_answer(*jobs)))
 
-    def test_the_newest_runs_jobs_get_runners_before_the_next_run_is_read(self):
+    def test_every_watched_run_is_read_before_the_first_runner_is_created(self):
+        self.fake.script(
+            NEWEST_RUNS,
+            Reply(
+                200,
+                body=runs_answer(
+                    run(3, "in_progress"), run(2, "in_progress"), run(1, "in_progress")
+                ),
+            ),
+        )
+        self.fake.script(run_path(3), Reply(200, body=run(3, "in_progress")))
+        self.jobs_of(3, job(30, "queued", [MEDIUM]))
         self.jobs_of(2, *(job(20 + i, "queued", [MEDIUM]) for i in range(3)))
         self.jobs_of(1, *(job(10 + i, "queued", [MEDIUM]) for i in range(2)))
         self.cycle(memory_with(usable_on("delta-slurm1", MEDIUM)))
         paths = [path for _, path, _ in self.fake.received]
         first_jit_config = paths.index(GENERATE_JIT_CONFIG)
-        self.assertLess(paths.index(RUNNERS), paths.index(jobs_path(2)))
-        self.assertLess(paths.index(jobs_path(2)), first_jit_config)
-        self.assertLess(first_jit_config, paths.index(jobs_path(1)))
-        self.assertEqual(self.submitted_size_labels(), [MEDIUM] * 5)
+        self.assertLess(paths.index(RUNNERS), paths.index(jobs_path(1)))
+        for run_id in (1, 2, 3):
+            self.assertLess(paths.index(jobs_path(run_id)), first_jit_config)
+        self.assertEqual(self.submitted_size_labels(), [MEDIUM] * 6)
+
+    def test_an_old_runs_older_job_gets_its_runner_before_newer_runs_younger_jobs(self):
+        # A re-run keeps its old run id: run 1's job is older than every job of run 2
+        self.jobs_of(
+            2,
+            job(20, "queued", [MEDIUM], created_at=NOW - 60),
+            job(21, "queued", [MEDIUM], created_at=NOW - 50),
+            job(22, "queued", [SMALL], created_at=NOW - 30),
+        )
+        self.jobs_of(1, job(10, "queued", [SMALL], created_at=NOW - 120))
+        self.cycle(memory_with(usable_on("delta-slurm1", MEDIUM, SMALL)))
+        # Before run 2's younger jobs of the other label and of its own
+        self.assertEqual(self.submitted_size_labels(), [SMALL, MEDIUM, MEDIUM, SMALL])
+
+    def test_a_probe_goes_just_ahead_of_its_own_sizes_runners(self):
+        records = out_on(
+            usable_on("thor-slurm1", MEDIUM, SMALL), "trpro-slurm1", MEDIUM, NOW - 60
+        )
+        self.jobs_of(
+            2, *(job(20 + i, "queued", [MEDIUM], created_at=NOW - 50) for i in range(2))
+        )
+        self.jobs_of(1, job(10, "queued", [SMALL], created_at=NOW - 100))
+        self.cycle(memory_with(records))
+        self.assertEqual(
+            list(
+                zip(
+                    self.submitted_size_labels(),
+                    self.placements(self.slurm.commands("sbatch")),
+                )
+            ),
+            [
+                (SMALL, "anywhere"),
+                (MEDIUM, "pinned:trpro-slurm1"),
+                (MEDIUM, "excluding:trpro-slurm1"),
+                (MEDIUM, "excluding:trpro-slurm1"),
+            ],
+        )
+
+    def test_reading_every_run_first_changes_the_order_not_the_runners(self):
+        # Two medium runners can still take a job, trpro-slurm1's medium retry is due, and small is usable
+        # nowhere
+        self.add_runner("RUNNING")
+        self.add_runner("PENDING", "offline")
+        records = out_on(
+            usable_on("thor-slurm1", MEDIUM), "trpro-slurm1", MEDIUM, seen_at=NOW - 60
+        )
+        self.jobs_of(
+            2,
+            *(job(20 + i, "queued", [MEDIUM], created_at=NOW - 30) for i in range(3)),
+            *(job(23 + i, "queued", [SMALL], created_at=NOW - 30) for i in range(2)),
+        )
+        self.jobs_of(
+            1,
+            *(job(10 + i, "queued", [MEDIUM], created_at=NOW - 100) for i in range(2)),
+            job(12, "queued", [SMALL], created_at=NOW - 100),
+        )
+        self.cycle(memory_with(records))
+        sent = zip(
+            self.submitted_size_labels(),
+            self.placements(self.slurm.commands("sbatch")),
+        )
+        # The runners that planning after each run's read, newest run first, sends in all
+        self.assertEqual(
+            Counter(sent),
+            Counter(
+                {
+                    (MEDIUM, "excluding:trpro-slurm1"): 3,
+                    (MEDIUM, "pinned:trpro-slurm1"): 1,
+                    (SMALL, "anywhere"): 1,
+                }
+            ),
+        )
 
     def test_a_job_list_with_a_null_entry_leaves_that_run_out_and_the_cycle_goes_on(
         self,
@@ -797,7 +891,7 @@ class SubmitAsRunsAreReadTest(CycleAgainstFakes):
         memory = self.cycle(memory_with(usable_on("delta-slurm1", MEDIUM)))
         self.assertEqual(nodes_out(memory.launch_records, MEDIUM), {"delta-slurm1"})
 
-    def test_pending_runners_exclusions_are_narrowed_once_per_cycle_not_per_run(self):
+    def test_pending_runners_exclusions_are_narrowed_in_one_call(self):
         self.jobs_of(2, job(20, "queued", [MEDIUM]))
         self.jobs_of(1, job(10, "queued", [MEDIUM]))
         first = self.slurm.add_job(f"{PREFIX}a", excluded="trpro-slurm1,trpro-slurm2")
@@ -815,14 +909,14 @@ class SubmitAsRunsAreReadTest(CycleAgainstFakes):
             "\n".join(logs.output),
         )
 
-    def test_a_sbatch_that_timed_out_counts_as_in_flight(self):
-        # Its job may exist: a size usable nowhere gets no second runner in the cycle
+    def test_a_sbatch_that_timed_out_does_not_stop_the_wave(self):
         self.jobs_of(2, job(20, "queued", [MEDIUM]))
         self.jobs_of(1, job(10, "queued", [MEDIUM]))
         self.slurm.sbatch_times_out = True
-        with self.assertLogs(level=logging.WARNING):
-            self.cycle(empty_memory())
-        self.assertEqual(len(self.slurm.commands("sbatch")), 1)
+        with self.assertLogs(level=logging.WARNING) as logs:
+            self.cycle(memory_with(usable_on("delta-slurm1", MEDIUM)))
+        self.assertEqual(len(self.slurm.commands("sbatch")), 2)
+        self.assertIn("may have been submitted", logs.output[0])
 
     def test_rule_4_uses_this_cycles_evidence(self):
         # Last cycle trpro-slurm1 was out; this cycle squeue shows a newer runner there taking a job
@@ -838,12 +932,10 @@ class SubmitAsRunsAreReadTest(CycleAgainstFakes):
         (update,) = self.slurm.commands("scontrol")
         self.assertEqual(update[-1], "ExcNodeList=")
 
-    def test_evidence_filed_while_runs_are_read_is_stamped_when_it_is_filed(self):
-        # Run 2's jobs get runner U on thor-slurm1. Run 1's old job then shows that GitHub left the idle
-        # runner R there for over B: thor-slurm1 goes out after U went out, so U's failure there is the
-        # same event, not a failed retry that would double the wait
-        self.slurm.nodes = {"thor-slurm1": 8}
-        self.slurm.submit_spacing_s = 1
+    def test_evidence_from_the_jobs_read_is_weighed_before_the_wave(self):
+        # Run 1's old job shows that GitHub left the idle runner R on thor-slurm1 for over B: thor-slurm1
+        # goes out before any runner is planned, so none of the wave is sent there, and R is not counted
+        self.slurm.nodes = {"thor-slurm1": 8, "delta-slurm1": 8}
         r = self.slurm.add_job(
             f"{PREFIX}r",
             "RUNNING",
@@ -856,39 +948,51 @@ class SubmitAsRunsAreReadTest(CycleAgainstFakes):
             2, *(job(20 + i, "queued", [MEDIUM], created_at=NOW - 10) for i in range(2))
         )
         self.jobs_of(1, job(10, "queued", [MEDIUM], created_at=NOW - B - 30))
-        memory = self.cycle(memory_with(usable_on("thor-slurm1", MEDIUM)))
-        (u,) = [each for each in self.slurm.jobs if each != r]
-        self.assertEqual(self.slurm.jobs[u]["node"], "thor-slurm1")
-        self.slurm.now = NOW + 20
-        self.slurm.end_job(u, "FAILED")
-        memory = self.cycle(memory, NOW + 30)
+        records = usable_on("thor-slurm1", MEDIUM)
+        records = replace(
+            records,
+            by_node_and_size={
+                **records.by_node_and_size,
+                **usable_on("delta-slurm1", MEDIUM).by_node_and_size,
+            },
+        )
+        with self.assertLogs(level=logging.WARNING):
+            memory = self.cycle(memory_with(records))
+        self.assertEqual(
+            self.placements(self.slurm.commands("sbatch")),
+            ["excluding:thor-slurm1"] * 3,
+        )
         record = memory.launch_records.by_node_and_size[("thor-slurm1", MEDIUM)]
-        self.assertEqual(record.newest_failure_slurm_job_id, u)
-        self.assertEqual(record.failed_retries, 0)
+        self.assertEqual(record.out_since, NOW)
 
-    def test_after_slurm_is_taken_as_not_answering_later_runs_submit_nothing(self):
+    def test_after_slurm_is_taken_as_not_answering_every_run_stays_watched(self):
         self.jobs_of(2, *(job(20 + i, "queued", [MEDIUM]) for i in range(2)))
         self.jobs_of(1, job(10, "queued", [MEDIUM]))
         self.slurm.failing_commands.add("sbatch")
         with self.assertLogs(level=logging.WARNING):
             memory = self.cycle(memory_with(usable_on("thor-slurm1", MEDIUM)))
-        # Both of run 2's runners leave no job; run 1 is still read, and nothing is submitted for it
+        # The first two runners leave no job, and the third is not tried
         self.assertEqual(len(self.slurm.commands("sbatch")), 2)
-        self.assertIn(jobs_path(1), [path for _, path, _ in self.fake.received])
         self.assertEqual(memory.watched_run_ids, {1, 2})
 
-    def test_each_run_is_planned_when_it_is_read(self):
-        # A wave of 40 runners takes 40 s; trpro-slurm1's retry comes due 30 s into the cycle
+    def test_a_node_that_comes_due_during_the_wave_is_retried_in_the_next_cycle(self):
+        # A wave of 41 runners takes 41 s; trpro-slurm1's retry comes due 30 s into it
         records = out_on(
             usable_on("thor-slurm1", MEDIUM), "trpro-slurm1", MEDIUM, seen_at=NOW - 30
         )
         self.slurm.submit_spacing_s = 1
         self.jobs_of(2, *(job(100 + i, "queued", [MEDIUM]) for i in range(40)))
         self.jobs_of(1, job(10, "queued", [MEDIUM]))
-        self.cycle(memory_with(records))
-        pinned = [argv for argv in self.slurm.commands("sbatch") if "--nodes=1" in argv]
-        self.assertEqual(len(pinned), 1)
-        self.assertIn("--nodelist=trpro-slurm1", pinned[0])
+        memory = self.cycle(memory_with(records))
+        self.assertEqual(
+            self.placements(self.slurm.commands("sbatch")),
+            ["excluding:trpro-slurm1"] * 41,
+        )
+        # The wave's runners are still pending and count for the jobs; the retry is the one runner more
+        self.cycle(memory, NOW + 45)
+        self.assertEqual(
+            self.placements(self.slurm.commands("sbatch")[41:]), ["pinned:trpro-slurm1"]
+        )
 
     def test_runners_are_judged_as_the_runners_list_showed_them(self):
         # The runners list is read at the cycle start, when a runner on thor-slurm1 is 100 s old and
