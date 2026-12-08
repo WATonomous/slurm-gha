@@ -31,6 +31,25 @@ OUTAGE_REMINDER_INTERVAL_S = 10 * 60
 # How far back the history is read: GitHub allows a re-run up to 30 days after a run
 RERUN_WINDOW_S = 30 * 24 * 60 * 60
 
+# GitHub App authentication (github_auth.py)
+GITHUB_API_ROOT = "https://api.github.com"
+# What each installation token may do, whatever more the App was granted: read runs and jobs (Actions), and list,
+# create and delete the repository's self-hosted runners (Administration)
+INSTALLATION_TOKEN_PERMISSIONS = {"actions": "read", "administration": "write"}
+# GitHub docs: an installation token expires after an hour. Assumed when the answer gives no Date to time it by
+INSTALLATION_TOKEN_LIFETIME_S = 60 * 60
+# A token is replaced this long before it expires, so that a failed refresh leaves time to retry with the old one
+INSTALLATION_TOKEN_REFRESH_MARGIN_S = 10 * 60
+# Not sent this close to expiry: a request may take NETWORK_TIMEOUT to reach GitHub, and clocks are read to a second
+INSTALLATION_TOKEN_UNUSABLE_MARGIN_S = 60
+# A new token can be refused for a few seconds after GitHub issued it (octokit/auth-app.js#65): a 401 within this
+# long waits NEW_TOKEN_RETRY_WAIT_S and retries the same token instead of requesting another
+NEW_TOKEN_REPLICATION_S = 5
+NEW_TOKEN_RETRY_WAIT_S = 2
+# GitHub docs: iat 60 s in the past against clock drift, exp at most 10 minutes ahead of GitHub's clock
+APP_JWT_BACKDATE_S = 60
+APP_JWT_EXPIRES_IN_S = 9 * 60
+
 # Runners
 # The repository's Default runner group; generate-jitconfig requires one
 RUNNER_GROUP_ID = 1
