@@ -1,2 +1,4 @@
 requests==2.25.1
 python-dotenv===1.0.0
+PyJWT[crypto]==2.15.1
+cryptography==50.0.2
