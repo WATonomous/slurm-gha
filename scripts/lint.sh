@@ -30,7 +30,7 @@ fi
 
 # Install ruff for linting
 echo "📦 Installing ruff..."
-uv pip install ruff==0.17.5
+uv pip install ruff==0.17.8
 
 # Activate virtual environment and run ruff
 echo "🔍 Running ruff check..."
